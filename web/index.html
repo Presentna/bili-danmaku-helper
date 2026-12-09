@@ -243,18 +243,23 @@
       <span class="badge off" id="listenBadge">未开启</span>
       <span class="hint" id="listenRate">—</span>
       <div class="spacer"></div>
-      <span class="hint">10 秒内超过</span>
-      <input id="lisThreshold" type="number" min="2" max="200" value="15" class="numin">
-      <span class="hint">条自动跟发</span>
+      <span class="hint" id="lisThLabel">10 秒内同一条出现</span>
+      <input id="lisThreshold" type="number" min="2" max="200" value="3" class="numin">
+      <span class="hint" id="lisThUnit">次就跟发</span>
     </div>
     <div class="loopline" style="margin-top:7px">
       <span class="hint">冷却</span>
       <input id="lisCooldown" type="number" min="10" max="600" value="60" class="numin">
       <span class="hint">秒</span>
       <span class="hint" style="margin-left:10px">跟发</span>
-      <input id="lisText" placeholder="文字内容" style="width:150px;padding:5px 9px;font-size:12px">
-      <span class="hint">或</span>
-      <select id="lisEmo" title="选了表情就只发表情">
+      <select id="lisMode">
+        <option value="echo">复读热门弹幕</option>
+        <option value="echo_emoticon">复读热门表情</option>
+        <option value="text">固定文字</option>
+        <option value="emoticon">固定表情</option>
+      </select>
+      <input id="lisText" placeholder="文字内容" style="width:140px;padding:5px 9px;font-size:12px;display:none">
+      <select id="lisEmo" title="选一个表情" style="display:none">
         <option value="">选表情</option>
       </select>
       <span class="hint" id="listenAuto"></span>
@@ -594,12 +599,12 @@ async function refreshListen(){
       : '';
     $('listenAuto').textContent = st.auto_count
       ? `已跟发 ${st.auto_count} 条`
-      : (st.emoticon ? '跟发：表情' : '');
+      : (st.mode === 'echo' ? '跟发：复读文字'
+        : st.mode === 'echo_emoticon' ? '跟发：复读表情'
+        : st.emoticon ? '跟发：固定表情' : '');
     $('streamCount').textContent = st.total ? `累计 ${st.total} 条` : '';
-    if(!on && st.threshold) $('lisThreshold').value = st.threshold;
-    if(!on && st.cooldown && document.activeElement !== $('lisCooldown')){
-      $('lisCooldown').value = st.cooldown;
-    }
+    // 阈值/冷却由用户自己控制，不用后端值覆盖（避免刚改完又被刷回去）
+    // 冷却同理，交给用户自己填
     // 收集到的表情（别人在这直播间发成功的，格式一定对）
     const chips = $('emoChips');
     const emos = st.emoticons || [];
@@ -635,19 +640,44 @@ async function refreshListen(){
   }catch(e){}
 }
 
+// 跟发方式切换：复读 / 固定文字 / 固定表情
+function updateListenModeUI(){
+  const m = $('lisMode').value;
+  $('lisText').style.display = m === 'text' ? '' : 'none';
+  $('lisEmo').style.display = m === 'emoticon' ? '' : 'none';
+  if(m === 'echo'){
+    $('lisThLabel').textContent = '10 秒内同一条出现';
+    $('lisThUnit').textContent = '次就跟发';
+  }else if(m === 'echo_emoticon'){
+    $('lisThLabel').textContent = '10 秒内同一个表情出现';
+    $('lisThUnit').textContent = '次就跟发';
+  }else{
+    $('lisThLabel').textContent = '10 秒内超过';
+    $('lisThUnit').textContent = '条自动跟发';
+  }
+  // 阈值数值不动，完全由用户自己填
+}
+
 $('btnListenStart').onclick = async ()=>{
   if(!STATE.room_id){ toast('先识别直播间','err'); return; }
-  const th = Math.max(2, parseInt($('lisThreshold').value)||15);
+  const mode = $('lisMode').value;
+  const th = Math.max(2, parseInt($('lisThreshold').value)||3);
   const cd = Math.max(10, parseInt($('lisCooldown').value)||60);
   const one = $('lisText').value.trim();
   const emo = $('lisEmo').value;
   const texts = one ? [one] : (presets || []);
-  if(!emo && !texts.length){ toast('跟发内容填一句，或者选一个表情','err'); return; }
+  if(mode === 'text' && !texts.length){
+    toast('固定文字模式要先填一句，或者加个预设','err'); return;
+  }
+  if(mode === 'emoticon' && !emo){ toast('先选一个表情','err'); return; }
   try{
     await api('/api/listen/start', {window: 10, threshold: th, cooldown: cd,
-                                    texts, emoticon: emo});
-    toast(emo ? `监听已开启：超 ${th} 条就发表情，冷却 ${cd} 秒`
-              : `监听已开启：超 ${th} 条跟发文字，冷却 ${cd} 秒`, 'ok');
+                                    texts, emoticon: mode === 'emoticon' ? emo : '', mode});
+    const desc = mode === 'echo' ? `同一条出现 ${th} 次就复读`
+               : mode === 'echo_emoticon' ? `同一个表情出现 ${th} 次就复读`
+               : mode === 'emoticon' ? '超频就发表情'
+               : '超频就发文字';
+    toast(`监听已开启：${desc}，冷却 ${cd} 秒`, 'ok');
     refreshListen();
   }catch(e){ toast(e.message,'err'); }
 };
@@ -658,24 +688,57 @@ $('btnListenStop').onclick = async ()=>{
 };
 
 // 参数改动实时同步到正在运行的监听（不用停止再开）
+// 记住上次填的监听参数，重开页面不用重填
+function saveListenCfg(){
+  try{
+    localStorage.setItem('bili_listen_cfg', JSON.stringify({
+      th: $('lisThreshold').value,
+      cd: $('lisCooldown').value,
+      mode: $('lisMode').value,
+      text: $('lisText').value,
+    }));
+  }catch(e){}
+}
+function loadListenCfg(){
+  try{
+    const s = JSON.parse(localStorage.getItem('bili_listen_cfg') || '{}');
+    if(s.th) $('lisThreshold').value = s.th;
+    if(s.cd) $('lisCooldown').value = s.cd;
+    if(s.mode) $('lisMode').value = s.mode;
+    if(s.text) $('lisText').value = s.text;
+  }catch(e){}
+}
+
 async function syncListenConfig(){
+  saveListenCfg();
   if($('listenBadge').textContent !== '监听中') return;
-  const th = Math.max(2, parseInt($('lisThreshold').value)||15);
+  const mode = $('lisMode').value;
+  const th = Math.max(2, parseInt($('lisThreshold').value)||3);
   const cd = Math.max(10, parseInt($('lisCooldown').value)||60);
   const one = $('lisText').value.trim();
   const emo = $('lisEmo').value;
   const texts = one ? [one] : (presets || []);
-  if(!emo && !texts.length) return;
+  if(mode === 'text' && !texts.length) return;
+  if(mode === 'emoticon' && !emo) return;
   try{
     await api('/api/listen/config', {window:10, threshold:th, cooldown:cd,
-                                     texts, emoticon: emo});
-    toast(emo ? `已改为发表情，阈值 ${th} 条` : `已改为发文字，阈值 ${th} 条`, 'ok');
+                                     texts, emoticon: mode === 'emoticon' ? emo : '', mode});
+    const desc = mode === 'echo' ? `复读文字（同一条 ${th} 次）`
+               : mode === 'echo_emoticon' ? `复读表情（同一个 ${th} 次）`
+               : mode === 'emoticon' ? '发表情' : '发文字';
+    toast(`已改为${desc}`, 'ok');
   }catch(e){ toast(e.message,'err'); }
 }
 $('lisThreshold').addEventListener('change', syncListenConfig);
 $('lisCooldown').addEventListener('change', syncListenConfig);
 $('lisText').addEventListener('change', syncListenConfig);
 $('lisEmo').addEventListener('change', syncListenConfig);
+$('lisMode').addEventListener('change', ()=>{
+  updateListenModeUI();
+  syncListenConfig();
+});
+loadListenCfg();
+updateListenModeUI();
 
 // 把表情填进监听区的下拉框（按表情包分组）
 let emoOptRoom = 0;

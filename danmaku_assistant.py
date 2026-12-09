@@ -817,7 +817,10 @@ class DanmuListener:
         self.cooldown = 60.0
         self.texts = []
         self.emoticon = ""       # 非空时，超频跟发改成只发这个表情
-        self.recent = deque()
+        self.mode = "echo"       # echo=复读热门弹幕 / text=固定文字 / emoticon=固定表情
+        self._echoed = deque(maxlen=60)   # 已经复读过的内容，避免重复
+        self.recent = deque()    # (时间, 内容)
+        self.recent_emos = deque(maxlen=400)   # (时间, 表情编号)
         self.stream = deque(maxlen=40)
         self.total = 0
         self.auto_count = 0
@@ -828,7 +831,7 @@ class DanmuListener:
         self._wbi = {"ts": 0.0, "key": ""}
 
     # ---- 对外 ----
-    def start(self, room_id, window, threshold, cooldown, texts, emoticon=""):
+    def start(self, room_id, window, threshold, cooldown, texts, emoticon="", mode="echo"):
         self.stop()
         self.room_id = int(room_id)
         self.window = max(3.0, float(window))
@@ -836,6 +839,8 @@ class DanmuListener:
         self.cooldown = max(10.0, float(cooldown))
         self.texts = [t.strip() for t in texts if str(t).strip()]
         self.emoticon = (emoticon or "").strip()
+        self.mode = mode if mode in ("echo", "echo_emoticon", "text", "emoticon") else "echo"
+        self._echoed.clear()
         with self.lock:
             self.recent.clear()
             self.stream.clear()
@@ -869,6 +874,7 @@ class DanmuListener:
                 "cooldown": self.cooldown,
                 "texts": self.texts,
                 "emoticon": self.emoticon,
+                "mode": self.mode,
                 "emoticons": emos,
             }
 
@@ -1014,27 +1020,93 @@ class DanmuListener:
                     "name": content.strip("[]"),
                     "count": 1,
                 }
+            self.recent_emos.append((time.time(), eu))
 
     def _on_danmaku(self, user, text):
         now = time.time()
-        need_auto = False
+        payload = None
         with self.lock:
             self.total += 1
             self.stream.append(f"{user}：{text}")
-            self.recent.append(now)
-            while self.recent and now - self.recent[0] > self.window:
+            self.recent.append((now, text))
+            while self.recent and now - self.recent[0][0] > self.window:
                 self.recent.popleft()
             self.rate = len(self.recent)
-            if self.rate >= self.threshold and now - self.last_auto >= self.cooldown:
-                self.last_auto = now
-                need_auto = True
-        if need_auto:
-            threading.Thread(target=self._auto_send, daemon=True).start()
 
-    def _auto_send(self):
+            if now - self.last_auto >= self.cooldown:
+                if self.mode == "echo":
+                    cand = self._pick_echo()
+                    if cand:
+                        self.last_auto = now
+                        self._echoed.append(cand)
+                        payload = ("echo", cand)
+                elif self.mode == "echo_emoticon":
+                    cand = self._pick_echo_emoticon()
+                    if cand:
+                        self.last_auto = now
+                        self._echoed.append(cand)
+                        payload = ("echo_emo", cand)
+                elif self.rate >= self.threshold:
+                    self.last_auto = now
+                    payload = ("fixed", "")
+        if payload:
+            threading.Thread(target=self._auto_send, args=payload, daemon=True).start()
+
+    def _pick_echo(self):
+        """从最近窗口里挑一条被刷起来的弹幕（同一条出现 >= threshold 次）。"""
+        now = time.time()
+        cnt = {}
+        for ts, t in self.recent:
+            if now - ts > self.window:   # 双保险：窗口外的旧弹幕不参与
+                continue
+            t = (t or "").strip()
+            if len(t) < 2 or len(t) > 20:
+                continue
+            if t.startswith("["):        # 表情弹幕跳过
+                continue
+            cnt[t] = cnt.get(t, 0) + 1
+        if not cnt:
+            return ""
+        for txt, n in sorted(cnt.items(), key=lambda x: -x[1])[:5]:
+            if n >= self.threshold and txt not in self._echoed:
+                return txt
+        return ""
+
+    def _pick_echo_emoticon(self):
+        """从最近窗口里挑一个被刷起来的表情（同一个表情出现 >= threshold 次）。"""
+        now = time.time()
+        cnt = {}
+        for ts, eu in self.recent_emos:
+            if now - ts > self.window:
+                continue
+            cnt[eu] = cnt.get(eu, 0) + 1
+        if not cnt:
+            return ""
+        for eu, n in sorted(cnt.items(), key=lambda x: -x[1])[:5]:
+            if n >= self.threshold and eu not in self._echoed:
+                return eu
+        return ""
+
+    def _auto_send(self, kind="fixed", content=""):
+        if kind == "echo":
+            log(f"[监听] 「{content}」被刷起来了，跟着发一条")
+            send_with_cooldown(content, from_loop=True)
+            with self.lock:
+                self.auto_count += 1
+            return
+        if kind == "echo_emo":
+            name = ""
+            rec = self.emoticons.get(content)
+            if rec:
+                name = rec.get("name") or ""
+            log(f"[监听] 表情「{name or content}」被刷起来了，跟着发一个")
+            send_with_cooldown("", from_loop=True, emoticon=content)
+            with self.lock:
+                self.auto_count += 1
+            return
         if self.emoticon:
             log(f"[监听] 弹幕过热（{self.rate} 条 / {int(self.window)} 秒），自动跟发：表情 {self.emoticon}")
-            res = send_with_cooldown("", from_loop=True, emoticon=self.emoticon)
+            send_with_cooldown("", from_loop=True, emoticon=self.emoticon)
             with self.lock:
                 self.auto_count += 1
             return
@@ -1043,7 +1115,7 @@ class DanmuListener:
             return
         txt = random.choice(self.texts)
         log(f"[监听] 弹幕过热（{self.rate} 条 / {int(self.window)} 秒），自动跟发：{txt}")
-        res = send_with_cooldown(txt, from_loop=True)
+        send_with_cooldown(txt, from_loop=True)
         with self.lock:
             self.auto_count += 1
 
@@ -1349,9 +1421,17 @@ class Handler(BaseHTTPRequestHandler):
                 th = int(body.get("threshold", 15) or 15)
                 cd = float(body.get("cooldown", 60) or 60)
                 emo = str(body.get("emoticon", "") or "").strip()
-                LISTENER.start(CFG["room_id"], w, th, cd, texts, emo)
-                what = f"表情 {emo}" if emo else f"{len(texts)} 条文案"
-                log(f"弹幕监听已开启：{th} 条 / {w:.0f} 秒触发，冷却 {cd:.0f} 秒，跟发 {what}")
+                mode = str(body.get("mode", "echo") or "echo").strip()
+                LISTENER.start(CFG["room_id"], w, th, cd, texts, emo, mode)
+                if mode == "echo":
+                    what = f"复读文字（同一条出现 {th} 次）"
+                elif mode == "echo_emoticon":
+                    what = f"复读表情（同一个出现 {th} 次）"
+                elif emo:
+                    what = f"表情 {emo}"
+                else:
+                    what = f"{len(texts)} 条文案"
+                log(f"弹幕监听已开启：{w:.0f} 秒窗口，冷却 {cd:.0f} 秒，跟发 {what}")
                 self._json({"ok": True})
                 return
             if path == "/api/float":
@@ -1387,10 +1467,19 @@ class Handler(BaseHTTPRequestHandler):
                                           if str(t).strip()]
                     if body.get("emoticon") is not None:
                         LISTENER.emoticon = str(body["emoticon"] or "").strip()
-                    what = (f"表情 {LISTENER.emoticon}" if LISTENER.emoticon
-                            else f"{len(LISTENER.texts)} 条文案")
-                    log(f"监听参数已更新：{LISTENER.threshold} 条 / "
-                        f"{LISTENER.window:.0f} 秒触发，冷却 {LISTENER.cooldown:.0f} 秒，跟发 {what}")
+                    if body.get("mode") is not None:
+                        m = str(body["mode"] or "echo").strip()
+                        LISTENER.mode = m if m in ("echo", "echo_emoticon", "text", "emoticon") else "echo"
+                    if LISTENER.mode == "echo":
+                        what = f"复读文字（同一条出现 {LISTENER.threshold} 次）"
+                    elif LISTENER.mode == "echo_emoticon":
+                        what = f"复读表情（同一个出现 {LISTENER.threshold} 次）"
+                    elif LISTENER.emoticon:
+                        what = f"表情 {LISTENER.emoticon}"
+                    else:
+                        what = f"{len(LISTENER.texts)} 条文案"
+                    log(f"监听参数已更新：{LISTENER.window:.0f} 秒窗口，"
+                        f"冷却 {LISTENER.cooldown:.0f} 秒，跟发 {what}")
                 self._json({"ok": True})
                 return
             if path == "/api/listen/stop":
