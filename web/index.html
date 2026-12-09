@@ -57,6 +57,13 @@
 
   /* 房间行 */
   .roomline{display:flex;align-items:center;gap:9px;min-height:28px}
+  .histline{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
+  .hist-list{display:flex;gap:6px;flex-wrap:wrap}
+  .hist-chip{background:#171b23;border:1px solid var(--line);color:var(--muted);
+    border-radius:999px;padding:3px 10px;font-size:12px;cursor:pointer;font-family:inherit;
+    max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:.15s}
+  .hist-chip:hover{color:var(--txt);border-color:#3a4150}
+  .hist-chip.on{background:rgba(251,114,153,.14);border-color:rgba(251,114,153,.5);color:var(--pink)}
   .room-name{font-weight:600;font-size:13.5px}
   .room-sub{color:var(--dim);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .room-id{font-family:Consolas,monospace;color:var(--blue);font-size:12px}
@@ -176,6 +183,11 @@
       <button class="sm" id="btnDetect">识别</button>
       <input id="manualInput" placeholder="或粘链接/房间号" style="width:150px;padding:5px 9px;font-size:12px">
       <button class="ghost sm" id="btnManual">设定</button>
+    </div>
+    <div class="histline" id="histRow" style="display:none">
+      <span class="hint">最近看过</span>
+      <div class="hist-list" id="histList"></div>
+      <button class="ghost sm" id="btnHistClear" title="清空浏览记录" style="margin-left:auto;padding:2px 8px;font-size:11px">清空</button>
     </div>
   </div>
 
@@ -394,6 +406,7 @@ function render(){
     ? `已发 ${STATE.repeat_count} 条` : '';
 
   if(STATE.room_id) loadEmoOptions();
+  loadHistory();
 }
 
 /* ================= 预设 ================= */
@@ -739,6 +752,46 @@ $('lisMode').addEventListener('change', ()=>{
 });
 loadListenCfg();
 updateListenModeUI();
+
+// 看过的直播间：最近的排前面
+let histSig = '';
+async function loadHistory(){
+  try{
+    const r = await api('/api/room/history');
+    if(!r.ok) return;
+    const items = (r.items || []).slice(0, 10);
+    const sig = JSON.stringify([items.map(h => h.room_id), r.current]);
+    if(sig === histSig) return;      // 没变化就不重绘，避免闪烁
+    histSig = sig;
+    if(!items.length){ $('histRow').style.display = 'none'; return; }
+    $('histRow').style.display = 'flex';
+    $('histList').innerHTML = items.map(h => {
+      const on = String(h.room_id) === String(r.current) ? ' on' : '';
+      const label = h.anchor || ('房间 ' + h.room_id);
+      return `<button class="hist-chip${on}" data-rid="${h.room_id}" title="房间 ${h.room_id}">${esc(label)}</button>`;
+    }).join('');
+    $('histList').querySelectorAll('.hist-chip').forEach(b => {
+      b.onclick = () => switchRoom(+b.dataset.rid, b.textContent);
+    });
+  }catch(e){}
+}
+
+async function switchRoom(rid, name){
+  try{
+    await api('/api/room/set', {input: String(rid)});
+    toast(`已切到 ${name}`, 'ok');
+    refresh(); loadHistory();
+  }catch(e){ toast(e.message, 'err'); }
+}
+
+$('btnHistClear').onclick = async ()=>{
+  try{
+    await api('/api/room/history/clear', {});
+    histSig = '';
+    loadHistory();
+    toast('已清空浏览记录');
+  }catch(e){ toast(e.message, 'err'); }
+};
 
 // 把表情填进监听区的下拉框（按表情包分组）
 let emoOptRoom = 0;

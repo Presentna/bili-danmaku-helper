@@ -142,6 +142,19 @@ def save_config(cfg: dict) -> None:
 CFG = load_config()
 
 
+def push_room_history(room_id, anchor="") -> None:
+    """把看过的直播间记进历史，最近的排前面，最多留 20 条。"""
+    try:
+        rid = int(room_id)
+        hist = [h for h in (CFG.get("room_history") or [])
+                if int(h.get("room_id", 0)) != rid]
+        hist.insert(0, {"room_id": rid, "anchor": (anchor or "").strip(),
+                        "ts": time.time()})
+        CFG["room_history"] = hist[:20]
+    except Exception:
+        pass
+
+
 # ---------------------------------------------------------------- B 站接口
 
 
@@ -1302,6 +1315,11 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     self._send(404, b"", "text/plain")
                 return
+            if path == "/api/room/history":
+                items = CFG.get("room_history") or []
+                self._json({"ok": True, "items": items,
+                            "current": CFG.get("room_id")})
+                return
             self._send(404, b"not found", "text/plain")
         except Exception as e:
             log(f"GET {path} 出错：{e}")
@@ -1340,6 +1358,7 @@ class Handler(BaseHTTPRequestHandler):
                 CFG["short_id"] = short_id
                 CFG["room_title"] = info.get("title", "")
                 CFG["anchor"] = info.get("anchor", "")
+                push_room_history(real, info.get("anchor", ""))
                 save_config(CFG)
                 log(f"识别到直播间 {short_id} → {real}（{info.get('anchor')}）")
                 self._json({"ok": True, "url": url, "short_id": short_id, **info})
@@ -1361,9 +1380,15 @@ class Handler(BaseHTTPRequestHandler):
                 CFG["short_id"] = rid
                 CFG["room_title"] = info.get("title", "")
                 CFG["anchor"] = info.get("anchor", "")
+                push_room_history(real, info.get("anchor", ""))
                 save_config(CFG)
                 log(f"手动设置直播间 {rid} → {real}")
                 self._json({"ok": True, "short_id": rid, **info})
+                return
+            if path == "/api/room/history/clear":
+                CFG["room_history"] = []
+                save_config(CFG)
+                self._json({"ok": True})
                 return
             if path == "/api/danmaku/send":
                 body = self._body()
