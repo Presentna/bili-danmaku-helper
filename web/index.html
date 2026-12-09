@@ -800,7 +800,10 @@ $('btnAutoStart').onclick = async ()=>{
   }
   const iv = Math.max(5, parseInt($('autoInterval').value)||10);
   try{
-    await api('/api/repeat/start', {text: t, emoticon: emo, interval: iv});
+    await api('/api/repeat/start', {
+      text: t, emoticon: emo, interval: iv,
+      emo_name: lastEmo ? lastEmo.name : ''
+    });
     toast(emo ? `开始循环发「${lastEmo.name}」，${iv} 秒一次`
               : `开始循环发这段文字，${iv} 秒一次`, 'ok');
     refresh();

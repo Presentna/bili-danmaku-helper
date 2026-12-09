@@ -639,10 +639,11 @@ class Repeat:
         self.count = 0
         self.stop_event = threading.Event()
 
-    def start(self, text: str, interval: float, emoticon: str = ""):
+    def start(self, text: str, interval: float, emoticon: str = "", emo_name: str = ""):
         self.stop()
         self.text = text
         self.emoticon = emoticon
+        self.emo_name = emo_name or ""
         self.interval = max(LOOP_MIN_INTERVAL, float(interval))
         self.count = 0
         self.running = True
@@ -663,9 +664,10 @@ class Repeat:
                 self.running = False
                 return
             try:
-                res = send_with_cooldown(self.text, from_loop=True, emoticon=self.emoticon)
+                res = send_with_cooldown(self.text, from_loop=True,
+                                         emoticon=self.emoticon, emo_content=self.emo_name)
                 self.count += 1
-                shown = f"[表情 {self.emoticon}]" if self.emoticon else self.text
+                shown = (self.emo_name or "表情") if self.emoticon else self.text
                 log(f"[悬浮窗] {shown} → {res.get('message')}")
             except Exception as e:
                 log(f"[悬浮窗] 出错：{e}")
@@ -1087,6 +1089,12 @@ class DanmuListener:
                 return eu
         return ""
 
+    def _emo_name(self, eu):
+        rec = self.emoticons.get(eu)
+        if rec:
+            return rec.get("name") or rec.get("content") or ""
+        return ""
+
     def _auto_send(self, kind="fixed", content=""):
         if kind == "echo":
             log(f"[监听] 「{content}」被刷起来了，跟着发一条")
@@ -1095,18 +1103,16 @@ class DanmuListener:
                 self.auto_count += 1
             return
         if kind == "echo_emo":
-            name = ""
-            rec = self.emoticons.get(content)
-            if rec:
-                name = rec.get("name") or ""
-            log(f"[监听] 表情「{name or content}」被刷起来了，跟着发一个")
-            send_with_cooldown("", from_loop=True, emoticon=content)
+            name = self._emo_name(content) or content
+            log(f"[监听] 表情「{name}」被刷起来了，跟着发一个")
+            send_with_cooldown("", from_loop=True, emoticon=content, emo_content=name)
             with self.lock:
                 self.auto_count += 1
             return
         if self.emoticon:
-            log(f"[监听] 弹幕过热（{self.rate} 条 / {int(self.window)} 秒），自动跟发：表情 {self.emoticon}")
-            send_with_cooldown("", from_loop=True, emoticon=self.emoticon)
+            name = self._emo_name(self.emoticon) or self.emoticon
+            log(f"[监听] 弹幕过热（{self.rate} 条 / {int(self.window)} 秒），自动跟发：表情「{name}」")
+            send_with_cooldown("", from_loop=True, emoticon=self.emoticon, emo_content=name)
             with self.lock:
                 self.auto_count += 1
             return
@@ -1148,7 +1154,7 @@ def send_with_cooldown(text: str, from_loop: bool = False, emoticon: str = "",
             return {"ok": False, "message": "还没有识别直播间"}
         res = BILI.send_danmaku(int(room_id), text, emoticon, emo_content)
         _last_send[0] = time.time()
-    shown = (emo_content or f"[表情 {emoticon}]") if emoticon else text
+    shown = (emo_content or "表情") if emoticon else text
     log(f"[发送] {shown} → {res.get('message')}")
     return res
 
@@ -1401,8 +1407,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not CFG.get("room_id"):
                     self._json({"ok": False, "message": "还没有识别直播间"})
                     return
-                REPEAT.start(text, float(body.get("interval", 10)), emoticon)
-                shown = (emo_content or f"[表情 {emoticon}]") if emoticon else text
+                REPEAT.start(text, float(body.get("interval", 10)), emoticon,
+                             str(body.get("emo_name", "") or "").strip())
+                shown = (emo_content or "表情") if emoticon else text
                 log(f"悬浮窗自动发送开始：{shown}，间隔 {REPEAT.interval:.0f} 秒")
                 self._json({"ok": True, "interval": REPEAT.interval})
                 return
@@ -1540,7 +1547,14 @@ def already_running(port: int) -> bool:
 def main():
     if already_running(8765):
         webbrowser.open("http://127.0.0.1:8765/")
-        print("助手已经在运行，已为你打开控制台。")
+        print("=" * 62)
+        print("  检测到助手已经在运行，已为你打开控制台。")
+        print("")
+        print("  如果你刚更新过程序、但界面还是旧的：")
+        print("  请先关掉之前那个黑色窗口（或任务管理器里结束 python.exe），")
+        print("  然后再重新双击「启动.bat」。")
+        print("=" * 62)
+        input("按回车关闭本窗口...")
         return
 
     port = pick_port()
