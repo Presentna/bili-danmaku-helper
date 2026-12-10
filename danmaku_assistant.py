@@ -46,6 +46,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 MIN_INTERVAL = 3.0          # 手动发送最短间隔（秒），低于此值 B 站会直接拒收
 LOOP_MIN_INTERVAL = 5.0     # 轮播最短间隔
+AUTO_SEND_LIMIT = 10        # 自动发送上限：跟发/轮播/连发发满这么多条就自动停
 
 # ---------------------------------------------------------------- DPAPI 加密
 
@@ -629,6 +630,10 @@ class Loop:
                 self.count += 1
                 self.last_msg = text if res.get("ok") else f"（失败）{text}"
                 log(f"[轮播] {text} → {res.get('message')}")
+                if self.count >= AUTO_SEND_LIMIT:
+                    log(f"[轮播] 已发 {self.count} 条，达到上限 {AUTO_SEND_LIMIT}，自动停止")
+                    self.running = False
+                    return
             except Exception as e:
                 log(f"[轮播] 出错：{e}")
             wait = self.interval + random.uniform(-0.15, 0.15) * self.interval
@@ -682,6 +687,10 @@ class Repeat:
                 self.count += 1
                 shown = (self.emo_name or "表情") if self.emoticon else self.text
                 log(f"[悬浮窗] {shown} → {res.get('message')}")
+                if self.count >= AUTO_SEND_LIMIT:
+                    log(f"[自动发送] 已发 {self.count} 条，达到上限 {AUTO_SEND_LIMIT}，自动停止")
+                    self.running = False
+                    return
             except Exception as e:
                 log(f"[悬浮窗] 出错：{e}")
             wait = self.interval + random.uniform(-0.1, 0.1) * self.interval
@@ -883,6 +892,7 @@ class DanmuListener:
                 "total": self.total,
                 "rate": self.rate,
                 "auto_count": self.auto_count,
+                "limit": AUTO_SEND_LIMIT,
                 "stream": list(self.stream)[-14:],
                 "window": self.window,
                 "threshold": self.threshold,
@@ -1114,6 +1124,10 @@ class DanmuListener:
             send_with_cooldown(content, from_loop=True)
             with self.lock:
                 self.auto_count += 1
+                reached = self.auto_count >= AUTO_SEND_LIMIT
+            if reached:
+                log(f"[监听] 已跟发 {self.auto_count} 条，达到上限 {AUTO_SEND_LIMIT}，自动停止监听")
+                self.stop()
             return
         if kind == "echo_emo":
             name = self._emo_name(content) or content
@@ -1121,6 +1135,10 @@ class DanmuListener:
             send_with_cooldown("", from_loop=True, emoticon=content, emo_content=name)
             with self.lock:
                 self.auto_count += 1
+                reached = self.auto_count >= AUTO_SEND_LIMIT
+            if reached:
+                log(f"[监听] 已跟发 {self.auto_count} 条，达到上限 {AUTO_SEND_LIMIT}，自动停止监听")
+                self.stop()
             return
         if self.emoticon:
             name = self._emo_name(self.emoticon) or self.emoticon
@@ -1128,6 +1146,10 @@ class DanmuListener:
             send_with_cooldown("", from_loop=True, emoticon=self.emoticon, emo_content=name)
             with self.lock:
                 self.auto_count += 1
+                reached = self.auto_count >= AUTO_SEND_LIMIT
+            if reached:
+                log(f"[监听] 已跟发 {self.auto_count} 条，达到上限 {AUTO_SEND_LIMIT}，自动停止监听")
+                self.stop()
             return
         if not self.texts:
             log("[监听] 弹幕过热，但没有设置跟发内容")
@@ -1137,6 +1159,10 @@ class DanmuListener:
         send_with_cooldown(txt, from_loop=True)
         with self.lock:
             self.auto_count += 1
+            reached = self.auto_count >= AUTO_SEND_LIMIT
+        if reached:
+            log(f"[监听] 已跟发 {self.auto_count} 条，达到上限 {AUTO_SEND_LIMIT}，自动停止监听")
+            self.stop()
 
 
 LISTENER = DanmuListener()
@@ -1545,6 +1571,7 @@ class Handler(BaseHTTPRequestHandler):
             "loop_count": LOOP.count,
             "repeat_running": REPEAT.running,
             "repeat_count": REPEAT.count,
+            "limit": AUTO_SEND_LIMIT,
             "listen": LISTENER.status(),
         }
 

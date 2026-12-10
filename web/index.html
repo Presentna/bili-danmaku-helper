@@ -392,7 +392,8 @@ function render(){
   $('loopBadge').textContent = STATE.loop_running ? '运行中' : '已停止';
   $('btnLoopStart').disabled = STATE.loop_running;
   $('btnLoopStop').disabled = !STATE.loop_running;
-  $('loopStat').textContent = STATE.loop_running ? `已发 ${STATE.loop_count} 条` : '';
+  $('loopStat').textContent = STATE.loop_running
+    ? `已发 ${STATE.loop_count}/${STATE.limit || 10} 条` : '';
   if(!STATE.loop_running && STATE.loop_interval && document.activeElement !== $('loopInterval')){
     $('loopInterval').value = STATE.loop_interval;
   }
@@ -403,7 +404,7 @@ function render(){
   $('btnAutoStart').disabled = STATE.repeat_running;
   $('btnAutoStop').disabled = !STATE.repeat_running;
   $('autoInfo').textContent = STATE.repeat_running
-    ? `已发 ${STATE.repeat_count} 条` : '';
+    ? `已发 ${STATE.repeat_count}/${STATE.limit || 10} 条` : '';
 
   if(STATE.room_id) loadEmoOptions();
   loadHistory();
@@ -611,7 +612,7 @@ async function refreshListen(){
       ? `${st.rate} 条 / ${st.window.toFixed(0)} 秒 · 累计 ${st.total}`
       : '';
     $('listenAuto').textContent = st.auto_count
-      ? `已跟发 ${st.auto_count} 条`
+      ? `已跟发 ${st.auto_count}/${st.limit || 10} 条`
       : (st.mode === 'echo' ? '跟发：复读文字'
         : st.mode === 'echo_emoticon' ? '跟发：复读表情'
         : st.emoticon ? '跟发：固定表情' : '');
