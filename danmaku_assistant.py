@@ -2047,6 +2047,12 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json({"ok": False, "message": "还没有抓取结果"})
                 return
+            if path == "/api/video/open":
+                folder = os.path.join(BASE_DIR, "下载结果")
+                os.makedirs(folder, exist_ok=True)
+                subprocess.Popen(["explorer", os.path.abspath(folder)])
+                self._json({"ok": True})
+                return
             if path == "/api/status":
                 self._json(self.status_payload())
                 return

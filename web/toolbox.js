@@ -1102,6 +1102,9 @@ $('btnVideoStop').onclick = async ()=>{
     refreshVideo();
   }catch(e){ toast(e.message, 'err'); }
 };
+$('btnVideoOpen').onclick = async ()=>{
+  try{ await api('/api/video/open', {}); }catch(e){ toast(e.message, 'err'); }
+};
 
 /* ================= 启动 ================= */
 refresh();
