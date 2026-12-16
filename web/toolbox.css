@@ -307,3 +307,8 @@ main:has(#livePage:not([hidden]) #histRow[style*="flex"]){--cover:clamp(176px,13
 .today-live.on{background:var(--rose);color:var(--err)}
 .today-row button{padding:4px 12px;font-size:12px;border-radius:8px}
 .today-row .hint{font-size:12px;color:var(--dim)}
+
+/* 视频下载 */
+.video-dl{margin-top:12px}
+.video-dl .hint{margin-top:6px;word-break:break-all;font-size:12px}
+.video-dl .bar{margin-top:6px}

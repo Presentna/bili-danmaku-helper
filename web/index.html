@@ -150,6 +150,12 @@
       <div class="room-meta"><strong>表情包抓取</strong><span class="badge" id="gifBadge">空闲</span></div>
       <div class="room-controls"><input id="gifKeyword" aria-label="搜索关键词" placeholder="输入角色名或主题，多个关键词用逗号分隔"><button class="primary" id="btnGifStart">开始抓取</button><button class="danger" id="btnGifStop" disabled>停止</button></div>
     </section>
+    <section class="cover search video-dl">
+      <div class="room-meta"><strong>视频下载</strong><span class="badge off" id="videoBadge">空闲</span></div>
+      <div class="room-controls"><input id="videoUrl" aria-label="视频链接或 BV 号" placeholder="粘贴 B 站视频链接或 BV 号"><button class="primary" id="btnVideoStart">下载视频</button><button class="danger" id="btnVideoStop" disabled>停止</button></div>
+      <div class="hint" id="videoInfo"></div>
+      <div class="bar"><i id="videoBar"></i></div>
+    </section>
     <div class="gallery-board">
       <section class="paper parameters"><div class="heading"><h2>抓取设置</h2><button id="btnGifSave" class="subtle">存为默认</button></div>
         <label>目标张数<input id="gifTarget" type="number" min="5" max="500" value="100"></label>

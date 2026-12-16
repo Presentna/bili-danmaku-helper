@@ -1054,15 +1054,66 @@ async function stopAutofill(){
   }catch(e){ toast(e.message, 'err'); }
 }
 
+/* ================= 视频下载 ================= */
+async function refreshVideo(){
+  try{
+    const r = await api('/api/video/status');
+    if(!r.ok) return;
+    renderVideo(r);
+  }catch(e){}
+}
+
+function renderVideo(r){
+  const badge = $('videoBadge');
+  if(!badge) return;
+  const running = !!r.running;
+  badge.className = 'badge ' + (running ? 'on' : 'off');
+  badge.textContent = running ? '下载中' : (r.status === 'done' ? '已完成' : r.status === 'error' ? '失败' : '空闲');
+  $('btnVideoStart').disabled = running;
+  $('btnVideoStop').disabled = !running;
+  const pct = r.total ? Math.min(100, Math.round(r.done / r.total * 100)) : 0;
+  $('videoBar').style.width = pct + '%';
+  let info = '';
+  if(running){
+    info = `${r.title || r.bvid} · ${(r.done / 1048576).toFixed(1)}/${(r.total / 1048576).toFixed(1)} MB (${pct}%)`;
+  }else if(r.status === 'done'){
+    info = `${r.title} · ${r.message} · ${r.path}`;
+  }else if(r.status === 'error'){
+    info = '失败：' + (r.message || '');
+  }else if(r.status === 'stopped'){
+    info = '已停止';
+  }
+  $('videoInfo').textContent = info;
+}
+
+$('btnVideoStart').onclick = async ()=>{
+  const url = $('videoUrl').value.trim();
+  if(!url){ toast('先粘贴视频链接或 BV 号', 'err'); return; }
+  try{
+    const r = await api('/api/video/start', {url});
+    if(!r.ok){ toast(r.message || '启动失败', 'err'); return; }
+    toast('开始下载视频');
+    refreshVideo();
+  }catch(e){ toast(e.message, 'err'); }
+};
+$('btnVideoStop').onclick = async ()=>{
+  try{
+    await api('/api/video/stop', {});
+    refreshVideo();
+  }catch(e){ toast(e.message, 'err'); }
+};
+
 /* ================= 启动 ================= */
 refresh();
 setInterval(() => { if (!refreshing) refresh(); }, 4000);
 setInterval(refreshLogs, 2500);
 setInterval(refreshListen, 1500);
 setInterval(loadTodayStats, 15000);
+setInterval(refreshVideo, 1500);
 refreshLogs();
 refreshListen();
 loadTodayStats();
+refreshVideo();
 updateCounter();
 loadGifDefaults();
 refreshGif();

@@ -546,6 +546,37 @@ class Bili:
                             "items": items})
         return out
 
+    # ---- 视频下载 ----
+    def video_info(self, bvid: str) -> dict:
+        try:
+            r = self.s.get("https://api.bilibili.com/x/web-interface/view",
+                           params={"bvid": bvid}, timeout=15)
+            d = (r.json() or {}).get("data") or {}
+            pages = d.get("pages") or []
+            return {
+                "bvid": bvid,
+                "aid": d.get("aid"),
+                "cid": d.get("cid") or (pages[0].get("cid") if pages else 0),
+                "title": d.get("title", ""),
+                "duration": d.get("duration", 0),
+                "owner": (d.get("owner") or {}).get("name", ""),
+            }
+        except Exception:
+            return {}
+
+    def video_playurl(self, bvid: str, cid: int, qn: int = 64) -> str:
+        try:
+            r = self.s.get("https://api.bilibili.com/x/player/playurl",
+                           params={"bvid": bvid, "cid": cid, "qn": qn,
+                                   "fnval": 1, "fourk": 0},
+                           timeout=15,
+                           headers={"Referer": f"https://www.bilibili.com/video/{bvid}/",
+                                    "User-Agent": UA})
+            durl = ((r.json() or {}).get("data") or {}).get("durl") or []
+            return durl[0].get("url", "") if durl else ""
+        except Exception:
+            return ""
+
     # ---- 发弹幕 ----
     def _wbi_key(self) -> str:
         now = time.time()
@@ -1023,6 +1054,121 @@ class AutoFill:
 
 
 AUTOFILL = AutoFill()
+
+
+def _parse_bvid(raw: str) -> str:
+    m = re.search(r"(BV[0-9A-Za-z]{10})", raw or "")
+    return m.group(1) if m else ""
+
+
+class VideoJob:
+    """B 站视频下载：BV/链接 → view → playurl(FLV/mp4) → 下载到 下载结果/"""
+
+    def __init__(self):
+        self.running = False
+        self.thread = None
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.bvid = ""
+        self.title = ""
+        self.total = 0
+        self.done = 0
+        self.status = "idle"
+        self.message = ""
+        self.path = ""
+
+    def start(self, raw):
+        with self.lock:
+            if self.running:
+                raise ValueError("视频正在下载中，请先停止")
+            self.bvid = ""
+            self.title = ""
+            self.total = 0
+            self.done = 0
+            self.status = "running"
+            self.message = ""
+            self.path = ""
+            self.stop_event = threading.Event()
+            self.running = True
+            self.thread = threading.Thread(target=self._run, args=(raw,), daemon=True)
+            self.thread.start()
+
+    def stop(self):
+        with self.lock:
+            self.stop_event.set()
+            self.running = False
+            if self.status == "running":
+                self.status = "stopped"
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "running": self.running,
+                "bvid": self.bvid,
+                "title": self.title,
+                "total": self.total,
+                "done": self.done,
+                "status": self.status,
+                "message": self.message,
+                "path": self.path,
+            }
+
+    def _run(self, raw):
+        try:
+            bvid = _parse_bvid(raw)
+            if not bvid:
+                raise ValueError("没识别出 BV 号（形如 BV1BeCDzPE1v）")
+            with self.lock:
+                self.bvid = bvid
+            info = BILI.video_info(bvid)
+            if not info.get("cid"):
+                raise ValueError("拿不到视频信息，可能视频不存在或需要登录")
+            title = info.get("title") or bvid
+            with self.lock:
+                self.title = title
+            url = BILI.video_playurl(bvid, info["cid"])
+            if not url:
+                raise ValueError("拿不到播放地址")
+            outdir = os.path.join(BASE_DIR, "下载结果")
+            os.makedirs(outdir, exist_ok=True)
+            safe = re.sub(r'[\\/:*?"<>|]+', "_", title).strip()[:80] or bvid
+            path = os.path.join(outdir, f"{safe}.mp4")
+            with self.lock:
+                self.path = path
+            headers = {"Referer": f"https://www.bilibili.com/video/{bvid}/", "User-Agent": UA}
+            with requests.get(url, headers=headers, stream=True, timeout=30) as r:
+                r.raise_for_status()
+                total = int(r.headers.get("content-length") or 0)
+                with self.lock:
+                    self.total = total
+                with open(path, "wb") as f:
+                    for chunk in r.iter_content(1024 * 256):
+                        if self.stop_event.is_set():
+                            raise InterruptedError()
+                        if chunk:
+                            f.write(chunk)
+                            with self.lock:
+                                self.done += len(chunk)
+            with self.lock:
+                self.status = "done"
+                self.message = f"下载完成：{os.path.getsize(path) / 1048576:.1f} MB"
+            log(f"[视频] 下载完成：{title} → {path}")
+        except InterruptedError:
+            with self.lock:
+                self.status = "stopped"
+                self.message = "已停止"
+            log("[视频] 下载已停止")
+        except Exception as e:
+            with self.lock:
+                self.status = "error"
+                self.message = str(e)
+            log(f"[视频] 下载失败：{e}")
+        finally:
+            with self.lock:
+                self.running = False
+
+
+VIDEOJOB = VideoJob()
 
 
 # ---------------------------------------------------------------- 弹幕监听
@@ -1907,6 +2053,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/stats/today":
                 self._json({"ok": True, **_today_stats()})
                 return
+            if path == "/api/video/status":
+                self._json({"ok": True, **VIDEOJOB.snapshot()})
+                return
             if path == "/api/logs":
                 with _log_lock:
                     self._json({"logs": list(_logs)})
@@ -2211,6 +2360,23 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/autofill/stop":
                 AUTOFILL.stop()
                 log("[补满] 已停止")
+                self._json({"ok": True})
+                return
+            if path == "/api/video/start":
+                body = self._body()
+                raw = str(body.get("url") or "").strip()
+                if not raw:
+                    self._json({"ok": False, "message": "请输入视频链接或 BV 号"})
+                    return
+                try:
+                    VIDEOJOB.start(raw)
+                except ValueError as e:
+                    self._json({"ok": False, "message": str(e)})
+                    return
+                self._json({"ok": True, **VIDEOJOB.snapshot()})
+                return
+            if path == "/api/video/stop":
+                VIDEOJOB.stop()
                 self._json({"ok": True})
                 return
             self._send(404, b"not found", "text/plain")
