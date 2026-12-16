@@ -1,14 +1,17 @@
 # -*- coding: utf-8 -*-
 """
-B 站直播弹幕助手
+B 站小工具箱
 ----------------
 本地运行的小工具：识别你在 Edge 里正在看的 B 站直播间，输入文字即可发送弹幕。
 
-启动后会开一个本地网页控制台（http://127.0.0.1:8765）。
-不修改任何系统设置，不写注册表，所有数据保存在本文件夹内。
+启动后默认使用本地地址 http://127.0.0.1:8765/，端口被占用时自动顺延。
+抓取结果和账号配置保存在项目目录。外观偏好保存在浏览器本地存储。
 """
 
 import base64
+import copy
+import math
+import tempfile
 import ctypes
 import hashlib
 import json
@@ -23,12 +26,11 @@ import sys
 import threading
 import time
 import traceback
-import webbrowser
 import zlib
 from collections import deque
 from ctypes import wintypes
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs, quote, urlencode
+from urllib.parse import urlparse, parse_qs, urlencode
 
 import requests
 
@@ -40,6 +42,10 @@ except Exception:
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 WEB_DIR = os.path.join(BASE_DIR, "web")
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
+GIF_DIR = os.path.join(BASE_DIR, "gif_fetch")        # 内置的抓取脚本
+GIF_OUT_ROOT = os.path.join(BASE_DIR, "抓取结果")     # 抓下来的图放这儿
+
+APP_NAME = "B站小工具箱"
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0")
@@ -75,16 +81,16 @@ def dpapi_encrypt(text: str) -> str:
         finally:
             ctypes.windll.kernel32.LocalFree(out.pbData)
         return "dpapi:" + base64.b64encode(raw).decode()
-    except Exception:
-        return "plain:" + base64.b64encode(text.encode("utf-8")).decode()
+    except Exception as exc:
+        raise RuntimeError("Windows 登录凭据加密失败，未覆盖原配置") from exc
 
 
 def dpapi_decrypt(token: str) -> str:
-    if token.startswith("plain:"):
-        return base64.b64decode(token[6:]).decode("utf-8")
-    if not token.startswith("dpapi:"):
-        return ""
     try:
+        if token.startswith("plain:"):
+            return base64.b64decode(token[6:], validate=True).decode("utf-8")
+        if not token.startswith("dpapi:"):
+            return token  # 旧版直接保存的登录串，下次成功保存时迁移。
         raw = base64.b64decode(token[6:])
         out = _DATA_BLOB()
         ok = ctypes.windll.crypt32.CryptUnprotectData(
@@ -116,44 +122,215 @@ DEFAULT_CONFIG = {
         "来了来了",
     ],
     "loop_interval": 15,
+    "auto_interval": 10,
+    "listen_cfg": {"window": 10, "threshold": 3, "cooldown": 60},
+    # 表情包抓取的默认参数（界面上可改，点「存为默认」写回这里）
+    "gif": {
+        "keyword": "",
+        "target": 100,      # 目标张数
+        "pages": 3,         # 每个视频翻几页热评
+        "gap": 15,          # 换视频间隔（秒）
+        "interval": 3,      # 同视频请求间隔（秒）
+        "batch": 5,         # 每扫几个视频长休一次
+        "rest": 200,        # 长休秒数
+        "min_like": 0,      # 评论点赞下限
+    },
+    # 每日发送计数（按自然日重置），用于「今日弹幕」统计
+    "daily_sends": {"date": "", "counts": {}},
 }
 
-_cfg_lock = threading.Lock()
+_cfg_lock = threading.RLock()
+# 仅串行化登录会话变更与正在提交的请求。排队等待和冷却不阻塞切换。
+_session_lock = threading.RLock()
+_target_revision = 0
+
+
+_unreadable_cookie = None
+_config_load_failed = False
 
 
 def load_config() -> dict:
-    cfg = dict(DEFAULT_CONFIG)
-    cfg["presets"] = list(DEFAULT_CONFIG["presets"])
-    if os.path.exists(CONFIG_PATH):
-        try:
-            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-                saved = json.load(f)
-            cfg.update(saved)
-        except Exception:
-            pass
+    global _unreadable_cookie, _config_load_failed
+    _unreadable_cookie = None
+    _config_load_failed = False
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8-sig") as f:
+            saved = json.load(f)
+        if not isinstance(saved, dict):
+            raise ValueError("配置应为对象")
+    except FileNotFoundError:
+        return cfg
+    except (OSError, ValueError):
+        _config_load_failed = True
+        return cfg
+    for key in ("gif", "listen_cfg"):
+        values = saved.pop(key, None)
+        if isinstance(values, dict):
+            cfg[key].update(values)
+    cfg.update(saved)
+    token = cfg.get("cookie")
+    if not isinstance(token, str):
+        _config_load_failed = True
+        cfg["cookie"] = ""
+    elif token:
+        cfg["cookie"] = dpapi_decrypt(token)
+        if not cfg["cookie"]:
+            # 换过 Windows 账户时仍可调整界面参数，原密文一直保留至重新登录。
+            _unreadable_cookie = token
+    if not cfg["cookie"]:
+        cfg.update(uname="", uid=0)
     return cfg
 
 
-def save_config(cfg: dict) -> None:
+def save_config(cfg: dict, *, clear_login=False) -> None:
+    global _unreadable_cookie
     with _cfg_lock:
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
+        if _config_load_failed:
+            raise RuntimeError("配置文件无法读取，请先检查 config.json。原文件已保留")
+        saved = copy.deepcopy(cfg)
+        cookie = saved.get("cookie")
+        if cookie:
+            saved["cookie"] = dpapi_encrypt(cookie)
+        elif _unreadable_cookie and not clear_login:
+            saved["cookie"] = _unreadable_cookie
+        # 临时文件与配置文件放在同一卷。写入中断仍保有上一次完整配置。
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile("w", dir=os.path.dirname(CONFIG_PATH),
+                                             encoding="utf-8", delete=False) as f:
+                tmp = f.name
+                json.dump(saved, f, ensure_ascii=False, indent=2, allow_nan=False)
+            os.replace(tmp, CONFIG_PATH)
+            if cookie or clear_login:
+                _unreadable_cookie = None
+        finally:
+            if tmp and os.path.isfile(tmp):
+                os.unlink(tmp)
 
 
 CFG = load_config()
 
 
-def push_room_history(room_id, anchor="") -> None:
-    """把看过的直播间记进历史，最近的排前面，最多留 20 条。"""
+def _send_target():
+    with _cfg_lock:
+        return (int(CFG.get("room_id") or 0), CFG.get("uid"), _target_revision)
+
+
+def _commit_config(*, clear_login=False, **changes):
+    """所有路由先保存候选配置，成功后才更新内存、停止旧目标的任务。"""
+    global _target_revision
+    with _cfg_lock:
+        changed = clear_login or any(key in changes and CFG.get(key) != changes[key]
+                                     for key in ("room_id", "uid", "cookie"))
+        save_config({**CFG, **changes}, clear_login=clear_login)
+        CFG.update(changes)
+        if changed:
+            _target_revision += 1  # 切回同一个房间也不恢复此前排队的请求。
+            LOOP.stop()
+            REPEAT.stop()
+            LISTENER.stop()
+            LISTENER.clear_room()
+            with _emo_lock:
+                _emo_cache.update(room=None, ts=0.0, data=None)
+
+
+def _set_room(real, short_id, info):
+    with _cfg_lock:
+        rid = int(real)
+        anchor = str(info.get("anchor") or "").strip()
+        hist = [h for h in (CFG.get("room_history") or [])
+                if isinstance(h, dict) and str(h.get("room_id")) != str(rid)]
+        hist.insert(0, {"room_id": rid, "anchor": anchor, "ts": time.time()})
+        _commit_config(room_id=rid, short_id=short_id, anchor=anchor,
+                       room_title=info.get("title", ""), room_history=hist[:20])
+
+
+# ---------------------------------------------------------------- 今日发送统计
+
+
+def _today_str():
+    return time.strftime("%Y-%m-%d")
+
+
+def _record_send(room_id):
+    """记录今天在某个直播间发了一条弹幕（按自然日累计，跨天自动清零）。"""
     try:
         rid = int(room_id)
-        hist = [h for h in (CFG.get("room_history") or [])
-                if int(h.get("room_id", 0)) != rid]
-        hist.insert(0, {"room_id": rid, "anchor": (anchor or "").strip(),
-                        "ts": time.time()})
-        CFG["room_history"] = hist[:20]
+        if not rid:
+            return
+        today = _today_str()
+        with _cfg_lock:
+            d = CFG.get("daily_sends") or {}
+            if d.get("date") != today:
+                d = {"date": today, "counts": {}}
+            counts = d.setdefault("counts", {})
+            k = str(rid)
+            counts[k] = int(counts.get(k, 0)) + 1
+            CFG["daily_sends"] = d
+            save_config(CFG)
     except Exception:
         pass
+
+
+def _today_count(room_id):
+    today = _today_str()
+    d = CFG.get("daily_sends") or {}
+    if d.get("date") != today:
+        return 0
+    return int((d.get("counts") or {}).get(str(int(room_id)), 0))
+
+
+_stats_room_cache = {}
+_stats_room_lock = threading.Lock()
+
+
+def _room_info_for_stats(room_id, ttl=120.0):
+    """今日统计用的独立缓存，不和主界面的单房间缓存打架。"""
+    now = time.time()
+    with _stats_room_lock:
+        hit = _stats_room_cache.get(room_id)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+    try:
+        info = BILI.room_info(room_id)
+    except Exception:
+        info = {}
+    with _stats_room_lock:
+        _stats_room_cache[room_id] = (time.time(), info)
+    return info
+
+
+def _today_stats():
+    """今日（0 点起）各直播间已发弹幕数。"""
+    today = _today_str()
+    d = CFG.get("daily_sends") or {}
+    counts = (d.get("counts") or {}) if d.get("date") == today else {}
+    hist = CFG.get("room_history") or []
+    seen, order = set(), []
+    for h in hist:
+        if not isinstance(h, dict):
+            continue
+        rid = int(h.get("room_id", 0))
+        if rid and rid not in seen:
+            seen.add(rid)
+            order.append((rid, h.get("anchor") or ""))
+    cur = int(CFG.get("room_id") or 0)
+    if cur and cur not in seen:
+        order.insert(0, (cur, CFG.get("anchor") or ""))
+    items = []
+    for rid, anchor in order[:12]:
+        info = _room_info_for_stats(rid)
+        live = info.get("live", 0)
+        items.append({
+            "room_id": rid,
+            "anchor": info.get("anchor") or anchor or "",
+            "room_title": info.get("title", ""),
+            "count": int(counts.get(str(rid), 0)),
+            "live": live,
+            "live_text": "未开播" if live == 0 else ("直播中" if live == 1 else "轮播"),
+        })
+    return {"date": today, "limit": AUTO_SEND_LIMIT, "items": items}
 
 
 # ---------------------------------------------------------------- B 站接口
@@ -178,8 +355,10 @@ class Bili:
                     self.s.cookies.set(k.strip(), v.strip(), domain=".bilibili.com")
 
     def set_cookie(self, cookie_str: str):
-        CFG["cookie"] = cookie_str
-        self._apply_cookie()
+        with _session_lock:
+            _commit_config(cookie=cookie_str, uname="", uid=0, clear_login=not cookie_str)
+            self.s.cookies.clear()
+            self._apply_cookie()
 
     # ---- 登录 ----
     def qr_generate(self) -> dict:
@@ -199,6 +378,12 @@ class Bili:
         return d["data"]
 
     def qr_poll(self, key: str) -> dict:
+        with _session_lock:
+            return self._qr_poll(key)
+
+    def _qr_poll(self, key: str) -> dict:
+        # requests 会直接把响应的 Set-Cookie 写进当前会话，校验失败时要能回滚。
+        previous_cookies = self.s.cookies.copy()
         r = self.s.get("https://passport.bilibili.com/x/passport-login/web/qrcode/poll",
                        params={"qrcode_key": key},
                        headers={"Referer": "https://www.bilibili.com/"},
@@ -230,31 +415,34 @@ class Bili:
         #   2) 返回 url 的 query 参数（老格式）
         from_session = self._cookie_from_session()
         from_url = self._parse_login_url(data.get("url", ""))
-        cookie_str = from_session or from_url
+        cookie_str = from_session if _sessdata_from_cookie(from_session) else from_url
         log(f"[登录] 扫码通过：会话Cookie {len(from_session)} 字，url 取到 {len(from_url)} 字")
 
-        if not cookie_str:
+        if not _sessdata_from_cookie(cookie_str):
+            self.s.cookies = previous_cookies
             result["ok"] = False
             result["message"] = "扫码成功，但没能取到登录凭据，请刷新二维码重试"
             return result
 
-        CFG["cookie"] = cookie_str
-        self._apply_cookie()
-        save_config(CFG)
-
+        for part in cookie_str.split(";"):
+            if "=" in part:
+                key, value = part.split("=", 1)
+                self.s.cookies.set(key.strip(), value.strip(), domain=".bilibili.com")
         info = self.nav()
         if not info:
             # 凭据拿不到有效登录态，明确报错而不是假装成功
-            CFG["cookie"] = ""
-            save_config(CFG)
+            self.s.cookies = previous_cookies
             result["ok"] = False
             result["message"] = "取到的登录凭据无效，请刷新二维码重试"
             log("[登录] 凭据校验失败")
             return result
 
-        CFG["uname"] = info.get("uname", "")
-        CFG["uid"] = info.get("mid", 0)
-        save_config(CFG)
+        account = dict(cookie=cookie_str, uname=info.get("uname", ""), uid=info.get("mid", 0))
+        try:
+            _commit_config(**account)
+        except Exception:
+            self.s.cookies = previous_cookies
+            raise
         result["uname"] = CFG["uname"]
         result["ok"] = True
         return result
@@ -462,6 +650,34 @@ def room_info_cached(room_id: int, ttl: float = 30.0) -> dict:
     return data
 
 
+_refreshing_rooms = set()
+
+
+def _live_snapshot(room_id):
+    """状态轮询只读本地缓存，慢网络不会卡住网页和悬浮窗。"""
+    if not room_id:
+        return {}
+    with _room_cache_lock:
+        match = _room_cache["key"] == room_id
+        known = _room_cache["data"] if match else None
+        if (known is not None and time.time() - _room_cache["ts"] < 30) or room_id in _refreshing_rooms:
+            return known or {}
+        _refreshing_rooms.add(room_id)
+
+    def update():
+        try:
+            data = BILI.room_info(room_id)
+            with _room_cache_lock:
+                if room_id == CFG.get("room_id"):
+                    _room_cache.update(key=room_id, ts=time.time(), data=data)
+        finally:
+            with _room_cache_lock:
+                _refreshing_rooms.discard(room_id)
+
+    threading.Thread(target=update, daemon=True).start()
+    return known or {}
+
+
 # 表情包缓存（表情包很少变，缓存久一点）
 _emo_cache = {"room": None, "ts": 0.0, "data": None}
 _emo_lock = threading.Lock()
@@ -474,8 +690,11 @@ def emoticons_cached(room_id: int, ttl: float = 300.0) -> list:
                 and _emo_cache["data"] is not None
                 and now - _emo_cache["ts"] < ttl):
             return _emo_cache["data"]
+    expected = _send_target()
     data = BILI.get_emoticons(room_id)
-    with _emo_lock:
+    with _cfg_lock, _emo_lock:
+        if expected != _send_target():
+            return []
         _emo_cache.update(room=room_id, ts=time.time(), data=data)
     return data
 
@@ -566,6 +785,8 @@ def detect_room_from_edge():
     texts = []
     for hwnd, w in wins:
         try:
+            if APP_NAME in (getattr(w, "Name", "") or ""):
+                continue
             t = _read_address_bar(w)
             if t:
                 texts.append(t)
@@ -582,14 +803,49 @@ def detect_room_from_edge():
 
     # 地址栏可能被简化成只剩域名，尝试从标题里捞房间号（B站标题不含房间号，直接报错）
     raise RuntimeError(
-        "Edge 当前页面不是 B 站直播间。请在 Edge 里打开直播间页面后重试。\n"
-        f"（读到的地址栏内容：{texts[0][:80]}）"
+        "未找到直播间。请在另一个 Edge 窗口打开直播间，或直接粘贴房间号。"
     )
 
 
 # ---------------------------------------------------------------- 轮播
 
-class Loop:
+class _RoomTask:
+    """同一任务的旧线程退出前禁止重启，停止信号只对本次运行有效。"""
+    def start(self, *args, expected=None, **kwargs):
+        with _cfg_lock:
+            if self.thread and self.thread.is_alive():
+                if self.stop_event.is_set():
+                    raise ValueError("上一次任务正在停止，请稍候再启动")
+                raise ValueError("任务运行中，请先停止再启动")
+            target = _send_target()
+            if expected is not None and expected != target:
+                raise ValueError("房间或账号已经变更，请确认后重试")
+            if not target[0]:
+                raise ValueError("还没有识别直播间")
+            self._configure(*args, **kwargs)
+            self.target = target
+            self.stop_event = threading.Event()
+            self.thread = threading.Thread(target=self._worker, daemon=True)
+            self.running = True
+            try:
+                self.thread.start()
+            except Exception:
+                self.stop()
+                raise
+
+    def stop(self):
+        with _cfg_lock:
+            self.stop_event.set()
+            self.running = False
+
+    def _worker(self):
+        try:
+            self._run()
+        finally:
+            self.stop()
+
+
+class Loop(_RoomTask):
     def __init__(self):
         self.thread = None
         self.running = False
@@ -600,23 +856,11 @@ class Loop:
         self.last_msg = ""
         self.stop_event = threading.Event()
 
-    def start(self, interval: float, items: list):
-        self.stop()
+    def _configure(self, interval: float, items: list):
         self.interval = max(LOOP_MIN_INTERVAL, float(interval))
         self.items = [x for x in items if x.strip()]
         self.cursor = 0
         self.count = 0
-        self.running = True
-        self.stop_event.clear()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-
-    def stop(self):
-        self.running = False
-        self.stop_event.set()
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=1.5)
-        self.thread = None
 
     def _run(self):
         while not self.stop_event.is_set():
@@ -626,7 +870,10 @@ class Loop:
             text = self.items[self.cursor % len(self.items)]
             self.cursor += 1
             try:
-                res = send_with_cooldown(text, from_loop=True)
+                res = send_with_cooldown(text, from_loop=True, expected=self.target,
+                                         stopped=self.stop_event)
+                if self.stop_event.is_set() or res.get("cancelled"):
+                    return
                 self.count += 1
                 self.last_msg = text if res.get("ok") else f"（失败）{text}"
                 log(f"[轮播] {text} → {res.get('message')}")
@@ -645,7 +892,7 @@ class Loop:
 LOOP = Loop()
 
 
-class Repeat:
+class Repeat(_RoomTask):
     """悬浮窗用的单条重复发送。和主面板轮播各自独立，互不干扰。"""
 
     def __init__(self):
@@ -657,24 +904,12 @@ class Repeat:
         self.count = 0
         self.stop_event = threading.Event()
 
-    def start(self, text: str, interval: float, emoticon: str = "", emo_name: str = ""):
-        self.stop()
+    def _configure(self, text: str, interval: float, emoticon: str = "", emo_name: str = ""):
         self.text = text
         self.emoticon = emoticon
         self.emo_name = emo_name or ""
         self.interval = max(LOOP_MIN_INTERVAL, float(interval))
         self.count = 0
-        self.running = True
-        self.stop_event.clear()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
-
-    def stop(self):
-        self.running = False
-        self.stop_event.set()
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=1.5)
-        self.thread = None
 
     def _run(self):
         while not self.stop_event.is_set():
@@ -683,7 +918,10 @@ class Repeat:
                 return
             try:
                 res = send_with_cooldown(self.text, from_loop=True,
-                                         emoticon=self.emoticon, emo_content=self.emo_name)
+                                         emoticon=self.emoticon, emo_content=self.emo_name,
+                                         expected=self.target, stopped=self.stop_event)
+                if self.stop_event.is_set() or res.get("cancelled"):
+                    return
                 self.count += 1
                 shown = (self.emo_name or "表情") if self.emoticon else self.text
                 log(f"[悬浮窗] {shown} → {res.get('message')}")
@@ -700,6 +938,91 @@ class Repeat:
 
 
 REPEAT = Repeat()
+
+
+class AutoFill:
+    """一键补满：针对指定未开播直播间，每 interval 秒随机发一个表情，
+    发到今日上限（AUTO_SEND_LIMIT）或房间开播/手动停止为止。"""
+
+    def __init__(self):
+        self.running = False
+        self.room_id = 0
+        self.sent = 0
+        self.interval = 60.0
+        self.limit = AUTO_SEND_LIMIT
+        self.thread = None
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+
+    def start(self, room_id, interval=60.0):
+        with self.lock:
+            if self.running:
+                raise ValueError("补满任务正在运行，请先停止")
+            self.room_id = int(room_id)
+            self.interval = max(30.0, float(interval))
+            self.sent = 0
+            self.stop_event = threading.Event()
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.running = True
+            self.thread.start()
+
+    def stop(self):
+        with self.lock:
+            self.stop_event.set()
+            self.running = False
+
+    def status(self):
+        return {
+            "running": self.running,
+            "room_id": self.room_id,
+            "sent": self.sent,
+            "interval": self.interval,
+            "limit": self.limit,
+            "today": _today_count(self.room_id) if self.room_id else 0,
+        }
+
+    def _run(self):
+        try:
+            while not self.stop_event.is_set():
+                if _today_count(self.room_id) >= self.limit:
+                    log(f"[补满] 今日已发满 {self.limit} 条，停止")
+                    break
+                info = room_info_cached(self.room_id, ttl=30)
+                if info.get("live", 0) != 0:
+                    log("[补满] 直播间已开播，停止补满")
+                    break
+                emos = emoticons_cached(self.room_id)
+                pool = []
+                for pkg in emos:
+                    for e in (pkg.get("items") or []):
+                        if e.get("unique"):
+                            pool.append(e)
+                if not pool:
+                    log("[补满] 没有可用表情，停止")
+                    break
+                emo = random.choice(pool)
+                try:
+                    with _session_lock:
+                        res = BILI.send_danmaku(self.room_id, "",
+                                                emo.get("unique", ""),
+                                                emo.get("name", ""))
+                except Exception as e:
+                    log(f"[补满] 发送出错：{e}")
+                    res = {}
+                if res.get("ok"):
+                    self.sent += 1
+                    _record_send(self.room_id)
+                    log(f"[补满] 已发表情「{emo.get('name','')}」→ 今日 {_today_count(self.room_id)}/{self.limit}")
+                else:
+                    log(f"[补满] 发送失败：{res.get('message','')}")
+                if self.stop_event.wait(self.interval):
+                    return
+        finally:
+            with self.lock:
+                self.running = False
+
+
+AUTOFILL = AutoFill()
 
 
 # ---------------------------------------------------------------- 弹幕监听
@@ -828,7 +1151,7 @@ def _unpack(data: bytes):
         off += plen
 
 
-class DanmuListener:
+class DanmuListener(_RoomTask):
     """连直播间弹幕流，统计频率；超过阈值且冷却已过时，自动跟发一条。"""
 
     def __init__(self):
@@ -855,8 +1178,9 @@ class DanmuListener:
         self._wbi = {"ts": 0.0, "key": ""}
 
     # ---- 对外 ----
-    def start(self, room_id, window, threshold, cooldown, texts, emoticon="", mode="echo"):
-        self.stop()
+    def _configure(self, room_id, window, threshold, cooldown, texts, emoticon="", mode="echo"):
+        if int(room_id) != _send_target()[0]:
+            raise ValueError("直播间已切换，请重新开启监听")
         self.room_id = int(room_id)
         self.window = max(3.0, float(window))
         self.threshold = max(2, int(threshold))
@@ -864,31 +1188,32 @@ class DanmuListener:
         self.texts = [t.strip() for t in texts if str(t).strip()]
         self.emoticon = (emoticon or "").strip()
         self.mode = mode if mode in ("echo", "echo_emoticon", "text", "emoticon") else "echo"
-        self._echoed.clear()
+        self._clear_events()
+
+    def _clear_events(self):
         with self.lock:
+            self._echoed.clear()
             self.recent.clear()
+            self.recent_emos.clear()
             self.stream.clear()
             self.total = 0
             self.auto_count = 0
             self.last_auto = 0.0
             self.rate = 0
-        self.running = True
-        self.stop_event.clear()
-        self.thread = threading.Thread(target=self._run, daemon=True)
-        self.thread.start()
 
-    def stop(self):
-        self.running = False
-        self.stop_event.set()
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=2.5)
-        self.thread = None
+    def clear_room(self):
+        self._clear_events()
+        with self.lock:
+            self.emoticons.clear()
+            self.emoticon = ""
+            self.room_id = 0
 
     def status(self):
         with self.lock:
             emos = sorted(self.emoticons.values(), key=lambda x: -x["count"])[:40]
             return {
                 "running": self.running,
+                "room_id": self.room_id,
                 "total": self.total,
                 "rate": self.rate,
                 "auto_count": self.auto_count,
@@ -953,6 +1278,8 @@ class DanmuListener:
 
     def _loop(self):
         info = self._danmu_info()
+        if self.stop_event.is_set():
+            return
         token = info.get("token") or ""
         hosts = info.get("host_list") or []
         if not hosts:
@@ -962,6 +1289,8 @@ class DanmuListener:
         ws = _WS(host, port)
         ws.connect()
         try:
+            if self.stop_event.is_set():
+                return
             # uid 必须是登录账号的真实 UID，填 0 会被服务器直接断开
             buvid = ""
             for c in BILI.s.cookies:
@@ -992,6 +1321,8 @@ class DanmuListener:
                     continue
                 if op in (1, 2):
                     for op2, body in _unpack(payload):
+                        if self.stop_event.is_set():
+                            return
                         if op2 == 5 and body:
                             self._handle(body)
         finally:
@@ -1035,6 +1366,8 @@ class DanmuListener:
             return
         content = (ex.get("content") or "").strip()
         with self.lock:
+            if self.stop_event.is_set():
+                return
             rec = self.emoticons.get(eu)
             if rec:
                 rec["count"] += 1
@@ -1051,6 +1384,8 @@ class DanmuListener:
         now = time.time()
         payload = None
         with self.lock:
+            if self.stop_event.is_set():
+                return
             self.total += 1
             self.stream.append(f"{user}：{text}")
             self.recent.append((now, text))
@@ -1075,7 +1410,8 @@ class DanmuListener:
                     self.last_auto = now
                     payload = ("fixed", "")
         if payload:
-            threading.Thread(target=self._auto_send, args=payload, daemon=True).start()
+            threading.Thread(target=self._auto_send, args=(self.stop_event, self.target, *payload),
+                             daemon=True).start()
 
     def _pick_echo(self):
         """从最近窗口里挑一条被刷起来的弹幕（同一条出现 >= threshold 次）。"""
@@ -1118,51 +1454,33 @@ class DanmuListener:
             return rec.get("name") or rec.get("content") or ""
         return ""
 
-    def _auto_send(self, kind="fixed", content=""):
-        if kind == "echo":
-            log(f"[监听] 「{content}」被刷起来了，跟着发一条")
-            send_with_cooldown(content, from_loop=True)
-            with self.lock:
-                self.auto_count += 1
-                reached = self.auto_count >= AUTO_SEND_LIMIT
-            if reached:
-                log(f"[监听] 已跟发 {self.auto_count} 条，达到上限 {AUTO_SEND_LIMIT}，自动停止监听")
-                self.stop()
-            return
-        if kind == "echo_emo":
-            name = self._emo_name(content) or content
-            log(f"[监听] 表情「{name}」被刷起来了，跟着发一个")
-            send_with_cooldown("", from_loop=True, emoticon=content, emo_content=name)
-            with self.lock:
-                self.auto_count += 1
-                reached = self.auto_count >= AUTO_SEND_LIMIT
-            if reached:
-                log(f"[监听] 已跟发 {self.auto_count} 条，达到上限 {AUTO_SEND_LIMIT}，自动停止监听")
-                self.stop()
-            return
-        if self.emoticon:
-            name = self._emo_name(self.emoticon) or self.emoticon
-            log(f"[监听] 弹幕过热（{self.rate} 条 / {int(self.window)} 秒），自动跟发：表情「{name}」")
-            send_with_cooldown("", from_loop=True, emoticon=self.emoticon, emo_content=name)
-            with self.lock:
-                self.auto_count += 1
-                reached = self.auto_count >= AUTO_SEND_LIMIT
-            if reached:
-                log(f"[监听] 已跟发 {self.auto_count} 条，达到上限 {AUTO_SEND_LIMIT}，自动停止监听")
-                self.stop()
-            return
-        if not self.texts:
-            log("[监听] 弹幕过热，但没有设置跟发内容")
-            return
-        txt = random.choice(self.texts)
-        log(f"[监听] 弹幕过热（{self.rate} 条 / {int(self.window)} 秒），自动跟发：{txt}")
-        send_with_cooldown(txt, from_loop=True)
+    def _auto_send(self, stopped, target, kind="fixed", content=""):
+        # 从监听线程派生的请求也属于原任务，停止或重启后旧请求不得更新新任务。
         with self.lock:
+            if stopped.is_set() or self.auto_count >= AUTO_SEND_LIMIT:
+                return
+            text, emoticon = "", ""
+            if kind == "echo":
+                text = content
+            elif kind == "echo_emo":
+                emoticon = content
+            elif self.emoticon:
+                emoticon = self.emoticon
+            elif self.texts:
+                text = random.choice(self.texts)
+            else:
+                log("[监听] 弹幕过热，但没有设置跟发内容")
+                return
+            name = (self._emo_name(emoticon) or emoticon) if emoticon else ""
+        res = send_with_cooldown(text, from_loop=True, emoticon=emoticon, emo_content=name,
+                                 expected=target, stopped=stopped)
+        with _cfg_lock, self.lock:
+            if stopped.is_set() or res.get("cancelled"):
+                return
             self.auto_count += 1
-            reached = self.auto_count >= AUTO_SEND_LIMIT
-        if reached:
-            log(f"[监听] 已跟发 {self.auto_count} 条，达到上限 {AUTO_SEND_LIMIT}，自动停止监听")
-            self.stop()
+            if self.auto_count >= AUTO_SEND_LIMIT:
+                log(f"[监听] 已跟发 {self.auto_count} 条，达到上限 {AUTO_SEND_LIMIT}，自动停止监听")
+                self.stop()
 
 
 LISTENER = DanmuListener()
@@ -1175,7 +1493,14 @@ _last_send = [0.0]
 
 
 def send_with_cooldown(text: str, from_loop: bool = False, emoticon: str = "",
-                       emo_content: str = "") -> dict:
+                       emo_content: str = "", *, expected=None, stopped=None) -> dict:
+    target = expected if expected is not None else _send_target()
+    stopped = stopped if stopped is not None else threading.Event()
+    cancelled = {"ok": False, "cancelled": True, "message": "任务已停止或房间、账号已变更，已取消发送"}
+    if target != _send_target() or stopped.is_set():
+        return cancelled
+    if not target[0]:
+        return {"ok": False, "message": "还没有识别直播间"}
     text = (text or "").strip()
     if not emoticon:
         if not text:
@@ -1184,17 +1509,21 @@ def send_with_cooldown(text: str, from_loop: bool = False, emoticon: str = "",
             return {"ok": False, "message": "B 站弹幕最多 20 个字"}
 
     with _send_lock:
-        gap = time.time() - _last_send[0]
+        if target != _send_target() or stopped.is_set():
+            return cancelled
+        gap = time.monotonic() - _last_send[0]
         need = LOOP_MIN_INTERVAL if from_loop else MIN_INTERVAL
-        if gap < need:
-            time.sleep(need - gap)
-        room_id = CFG.get("room_id") or 0
-        if not room_id:
-            return {"ok": False, "message": "还没有识别直播间"}
-        res = BILI.send_danmaku(int(room_id), text, emoticon, emo_content)
-        _last_send[0] = time.time()
+        if gap < need and stopped.wait(need - gap):
+            return cancelled
+        with _session_lock:
+            if target != _send_target() or stopped.is_set():
+                return cancelled
+            res = BILI.send_danmaku(target[0], text, emoticon, emo_content)
+            _last_send[0] = time.monotonic()
     shown = (emo_content or "表情") if emoticon else text
     log(f"[发送] {shown} → {res.get('message')}")
+    if res.get("ok"):
+        _record_send(target[0])
     return res
 
 
@@ -1205,6 +1534,9 @@ _log_lock = threading.Lock()
 LOG_PATH = os.path.join(BASE_DIR, "运行日志.txt")
 
 
+_console_output = None
+
+
 def log(msg: str):
     line = f"{time.strftime('%m-%d %H:%M:%S')}  {msg}"
     with _log_lock:
@@ -1212,7 +1544,10 @@ def log(msg: str):
         if len(_logs) > 300:
             del _logs[:100]
     try:
-        print(line, flush=True)
+        if _console_output:
+            _console_output(msg)
+        else:
+            print(line, flush=True)
     except Exception:
         pass
     # 同时落盘，出问题时可以直接看文件排查
@@ -1223,6 +1558,245 @@ def log(msg: str):
             f.write(line + "\n")
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------- 表情包抓取
+
+
+def _sessdata_from_cookie(cookie: str) -> str:
+    """从登录 cookie 里抠出 SESSDATA，给抓图脚本用，省得再登录一次"""
+    m = re.search(r"SESSDATA=([^;]+)", cookie or "")
+    return m.group(1) if m else ""
+
+
+def _gif_options(values):
+    """保留未出现在表单中的已有参数，拒绝无效数值。"""
+    if not isinstance(values, dict):
+        raise ValueError("请检查抓取参数")
+    opts = dict(DEFAULT_CONFIG["gif"])
+    opts.update(CFG.get("gif") or {})
+    opts.update({k: v for k, v in values.items() if k in DEFAULT_CONFIG["gif"]})
+    opts["keyword"] = str(opts.get("keyword") or "").strip()
+    for key, minimum in (("target", 1), ("pages", 1), ("batch", 0), ("min_like", 0),
+                         ("interval", 0), ("gap", 0), ("rest", 0)):
+        try:
+            value = float(opts[key])
+            if not math.isfinite(value) or value < minimum:
+                raise ValueError
+            if key in ("target", "pages", "batch", "min_like"):
+                if not value.is_integer():
+                    raise ValueError
+                value = int(value)
+            opts[key] = value
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"抓取参数 {key} 无效，请检查数值") from None
+    return opts
+
+
+def _make_output_dir(keyword):
+    name = re.split(r"[,，]", keyword, maxsplit=1)[0]
+    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name)[:40].strip(". ") or "抓取"
+    if re.match(r"^(?:CON|NUL|AUX|PRN|COM[1-9]|LPT[1-9])(?:\.|$)", name, re.I):
+        name = "_" + name
+    os.makedirs(GIF_OUT_ROOT, exist_ok=True)
+    path = os.path.join(GIF_OUT_ROOT, name)
+    try:
+        os.mkdir(path)
+        return path
+    except FileExistsError:
+        # 同名任务不能读取或覆盖旧任务的清单、动图及总览。
+        return tempfile.mkdtemp(prefix=name + "_" + time.strftime("%Y%m%d_%H%M%S_"),
+                                dir=GIF_OUT_ROOT)
+
+
+def _inside_dir(root, filename):
+    if not root or not filename:
+        return False
+    try:
+        root = os.path.normcase(os.path.realpath(root))
+        full = os.path.normcase(os.path.realpath(filename))
+        return full != root and os.path.commonpath((root, full)) == root
+    except (ValueError, OSError):
+        return False
+
+
+def _gif_preview_file(folder, rel):
+    if not _inside_dir(GIF_OUT_ROOT, folder) or not isinstance(rel, str) or not rel:
+        return None
+    if os.path.isabs(rel) or ":" in rel or "\x00" in rel:
+        return None
+    path = os.path.realpath(os.path.join(folder, rel))
+    if os.path.splitext(path)[1].lower() not in (".gif", ".png", ".jpg", ".jpeg"):
+        return None
+    return path if _inside_dir(folder, path) and os.path.isfile(path) else None
+
+
+class GifJob:
+    """把内置的 bili_gif.py 当子进程跑，实时读它的输出做进度条"""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.proc = None
+        self.lines = deque(maxlen=500)
+        self.running = False
+        self.outdir = ""
+        self.keyword = ""
+        self.cur = 0
+        self.total = 0
+        self.phase = "空闲"
+        self.done_count = 0
+        self.results = []
+        self.started_at = 0.0
+        self.finished_at = 0.0
+        self.stop_requested = False
+        self.error = ""
+
+    # ---- 启动 ----
+    def start(self, p: dict) -> dict:
+        with self.lock:
+            if self.running:
+                return {"ok": False, "message": "已经在跑了，先等它结束"}
+            try:
+                opts = _gif_options(p)
+            except ValueError as exc:
+                return {"ok": False, "message": str(exc)}
+            kw = opts["keyword"]
+            if not kw or not kw.strip(",， "):
+                return {"ok": False, "message": "请先填关键词（角色名 / 主题）"}
+            script = os.path.join(GIF_DIR, "bili_gif.py")
+            if not os.path.isfile(script):
+                return {"ok": False, "message": "找不到 gif_fetch/bili_gif.py"}
+            try:
+                outdir = _make_output_dir(kw)
+            except OSError as exc:
+                return {"ok": False, "message": f"无法创建保存目录：{exc}"}
+            cmd = [sys.executable, "-u", script]
+            for key in ("target", "pages", "gap", "interval", "batch", "rest", "min_like"):
+                cmd.extend(["--" + key.replace("_", "-"), str(opts[key])])
+            cmd.extend(["--out", outdir, "--", kw])
+            env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+            sess = _sessdata_from_cookie(CFG.get("cookie") or "")
+            if sess:
+                env["BILI_SESSDATA"] = sess
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            try:
+                self.proc = subprocess.Popen(
+                    cmd, cwd=GIF_DIR, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                    errors="replace", env=env, creationflags=flags)
+            except Exception as e:
+                return {"ok": False, "message": f"启动失败：{e}"}
+
+            self.lines.clear()
+            self.results = []
+            self.outdir = outdir
+            self.keyword = kw
+            self.cur, self.total = 0, opts["target"]
+            self.done_count = 0
+            self.phase = "启动中"
+            self.error = ""
+            self.started_at = time.monotonic()
+            self.finished_at = 0.0
+            self.stop_requested = False
+            self.running = True
+            threading.Thread(target=self._read, daemon=True).start()
+            log(f"开始抓表情包：{kw}（目标 {self.total} 张）")
+            return {"ok": True}
+
+    def _read(self):
+        proc = self.proc
+        error = ""
+        try:
+            with proc.stdout:
+                for line in proc.stdout:
+                    line = line.rstrip()
+                    if not line:
+                        continue
+                    with self.lock:
+                        self.lines.append(line)
+                        if self.stop_requested:
+                            continue
+                        if line.startswith("①"):
+                            self.phase = "搜索视频"
+                        elif line.startswith("②"):
+                            self.phase = "翻评论"
+                        elif line.startswith("③"):
+                            self.phase = "下载中"
+                        match = re.search(r"累计\s+(\d+)/(\d+)\s*$", line)
+                        if match:
+                            self.cur, self.total = map(int, match.groups())
+        except Exception as exc:
+            error = f"抓取输出读取失败：{exc}"
+            if proc.poll() is None:
+                proc.terminate()
+        finally:
+            code = proc.wait()
+            self._finish(code, error)
+
+    def _finish(self, code, error):
+        # 直到清单完全解析后才允许启动下一批，避免新状态被上批线程回写。
+        results = []
+        manifest = os.path.join(self.outdir, "manifest.json")
+        try:
+            if os.path.isfile(manifest):
+                with open(manifest, encoding="utf-8") as f:
+                    data = json.load(f)
+                for row in data:
+                    if not isinstance(row, dict) or not _gif_preview_file(self.outdir, row.get("file")):
+                        continue
+                    results.append({
+                        "file": row["file"], "like": row.get("like", 0),
+                        "comment": str(row.get("comment") or "")[:60],
+                        "bvid": row.get("bvid", ""), "title": row.get("video_title", ""),
+                        "bytes": row.get("bytes", 0),
+                    })
+        except (OSError, ValueError, TypeError) as exc:
+            error = f"抓取清单读取失败：{exc}"
+        with self.lock:
+            self.results = results
+            self.done_count = len(results)
+            if self.stop_requested:
+                self.phase = "已停止"
+            elif code != 0 or error:
+                self.phase = "失败"
+                self.error = error or f"抓取程序异常退出（{code}），请查看任务日志"
+            else:
+                self.phase = "完成"
+            self.finished_at = time.monotonic()
+            self.proc = None
+            self.running = False
+            summary = f"抓取{self.phase}：{self.done_count} 张，目录 {self.outdir}"
+        log(summary)
+
+    def stop(self):
+        with self.lock:
+            if not self.running or not self.proc or self.proc.poll() is not None:
+                return {"ok": False, "message": "当前没有运行中的抓取任务"}
+            if self.stop_requested:
+                return {"ok": True}
+            try:
+                self.proc.terminate()
+            except OSError as exc:
+                return {"ok": False, "message": f"停止失败：{exc}"}
+            self.stop_requested = True
+            self.phase = "停止中"
+            log("已请求停止抓取")
+            return {"ok": True}
+
+    def status(self) -> dict:
+        with self.lock:
+            end = self.finished_at or time.monotonic()
+            return {
+                "running": self.running, "phase": self.phase,
+                "cur": self.cur, "total": self.total, "done": self.done_count,
+                "keyword": self.keyword, "outdir": self.outdir,
+                "elapsed": round(end - self.started_at, 1) if self.started_at else 0,
+                "results": [] if self.running else self.results,
+                "lines": list(self.lines)[-120:], "error": self.error,
+            }
+
+
+GIFJOB = GifJob()
 
 
 # ---------------------------------------------------------------- 二维码
@@ -1295,8 +1869,43 @@ class Handler(BaseHTTPRequestHandler):
                     with open(fp, "rb") as f:
                         self._send(200, f.read(), ctype)
                     return
+            if path == "/favicon.ico":
+                fp = os.path.join(WEB_DIR, "app.ico")
+                if os.path.isfile(fp):
+                    with open(fp, "rb") as f:
+                        self._send(200, f.read(), "image/x-icon")
+                    return
+            if path == "/api/gif/defaults":
+                self._json({"ok": True, "gif": CFG.get("gif", {})})
+                return
+            if path == "/api/gif/status":
+                self._json({"ok": True, **GIFJOB.status()})
+                return
+            if path == "/api/gif/file":
+                q = parse_qs(urlparse(self.path).query)
+                fp = _gif_preview_file(GIFJOB.outdir, q.get("p", [""])[0])
+                if fp:
+                    ext = os.path.splitext(fp)[1].lower()
+                    ctype = {".gif": "image/gif", ".png": "image/png",
+                             ".jpg": "image/jpeg", ".jpeg": "image/jpeg"}[ext]
+                    with open(fp, "rb") as f:
+                        self._send(200, f.read(), ctype)
+                    return
+                self._send(404, b"", "text/plain")
+                return
+            if path == "/api/gif/open":
+                folder = GIFJOB.outdir
+                if _inside_dir(GIF_OUT_ROOT, folder) and os.path.isdir(folder):
+                    subprocess.Popen(["explorer", os.path.abspath(folder)])
+                    self._json({"ok": True})
+                else:
+                    self._json({"ok": False, "message": "还没有抓取结果"})
+                return
             if path == "/api/status":
                 self._json(self.status_payload())
+                return
+            if path == "/api/stats/today":
+                self._json({"ok": True, **_today_stats()})
                 return
             if path == "/api/logs":
                 with _log_lock:
@@ -1355,37 +1964,44 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
+            if path == "/api/appearance":
+                choice = self._body().get("theme")
+                if choice not in ("light", "dark"):
+                    self._json({"ok": False, "message": "未知主题"})
+                    return
+                apply_theme = getattr(self.server, "set_theme", None)
+                self._json({"ok": True, "console": bool(apply_theme and apply_theme(choice))})
+                return
+            if path in ("/api/danmaku/send", "/api/loop/start", "/api/repeat/start",
+                        "/api/listen/start", "/api/listen/config"):
+                target = _send_target()
+                body = self._body()
+                if "room_id" in body and (not target[0] or
+                                          str(body["room_id"]).strip() != str(target[0])):
+                    self._json({"ok": False, "message": "直播间已切换，请确认当前房间后重试"})
+                    return
             if path == "/api/login/qr":
-                d = BILI.qr_generate()
+                with _session_lock:
+                    d = BILI.qr_generate()
                 self._json({"ok": True, "key": d["qrcode_key"], "url": d["url"],
                             "qr": make_qr_data_uri(d["url"])})
                 return
             if path == "/api/login/poll":
                 body = self._body()
                 res = BILI.qr_poll(body.get("key", ""))
-                if res.get("code") == 0:
+                if res.get("ok"):
                     log(f"登录成功：{res.get('uname') or ''}")
                 self._json({"ok": True, **res})
                 return
             if path == "/api/logout":
-                CFG["cookie"] = ""
-                CFG["uname"] = ""
-                CFG["uid"] = 0
                 BILI.set_cookie("")
-                BILI.s.cookies.clear()
-                save_config(CFG)
                 self._json({"ok": True})
                 return
             if path == "/api/room/detect":
                 url, short_id = detect_room_from_edge()
                 real = BILI.room_init(short_id)
                 info = room_info_cached(real, ttl=0)
-                CFG["room_id"] = real
-                CFG["short_id"] = short_id
-                CFG["room_title"] = info.get("title", "")
-                CFG["anchor"] = info.get("anchor", "")
-                push_room_history(real, info.get("anchor", ""))
-                save_config(CFG)
+                _set_room(real, short_id, info)
                 log(f"识别到直播间 {short_id} → {real}（{info.get('anchor')}）")
                 self._json({"ok": True, "url": url, "short_id": short_id, **info})
                 return
@@ -1402,23 +2018,16 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 real = BILI.room_init(rid)
                 info = room_info_cached(real, ttl=0)
-                CFG["room_id"] = real
-                CFG["short_id"] = rid
-                CFG["room_title"] = info.get("title", "")
-                CFG["anchor"] = info.get("anchor", "")
-                push_room_history(real, info.get("anchor", ""))
-                save_config(CFG)
+                _set_room(real, rid, info)
                 log(f"手动设置直播间 {rid} → {real}")
                 self._json({"ok": True, "short_id": rid, **info})
                 return
             if path == "/api/room/history/clear":
-                CFG["room_history"] = []
-                save_config(CFG)
+                _commit_config(room_history=[])
                 self._json({"ok": True})
                 return
             if path == "/api/danmaku/send":
-                body = self._body()
-                res = send_with_cooldown(body.get("text", ""),
+                res = send_with_cooldown(body.get("text", ""), expected=target,
                                          emoticon=(body.get("emoticon") or "").strip(),
                                          emo_content=(body.get("emo_content") or "").strip())
                 self._json(res)
@@ -1426,12 +2035,30 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/presets":
                 body = self._body()
                 items = [str(x).strip() for x in (body.get("presets") or []) if str(x).strip()]
-                CFG["presets"] = items
-                save_config(CFG)
+                _commit_config(presets=items)
                 self._json({"ok": True, "presets": items})
                 return
-            if path == "/api/loop/start":
+            if path == "/api/settings":
                 body = self._body()
+                with _cfg_lock:
+                    changes = {}
+                    for key in ("loop_interval", "auto_interval"):
+                        if body.get(key) is not None:
+                            value = float(body[key])
+                            if not math.isfinite(value):
+                                raise ValueError("间隔请填写有效数字")
+                            changes[key] = max(5, value)
+                    lc = body.get("listen_cfg")
+                    if isinstance(lc, dict):
+                        new_listen = dict(CFG["listen_cfg"])
+                        for k in ("window", "threshold", "cooldown"):
+                            if lc.get(k) is not None:
+                                new_listen[k] = int(lc[k]) if k == "threshold" else float(lc[k])
+                        changes["listen_cfg"] = new_listen
+                    _commit_config(**changes)
+                self._json({"ok": True})
+                return
+            if path == "/api/loop/start":
                 items = [str(x).strip() for x in (body.get("items") or []) if str(x).strip()]
                 if not items:
                     self._json({"ok": False, "message": "请至少选一条文案"})
@@ -1439,7 +2066,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not CFG.get("room_id"):
                     self._json({"ok": False, "message": "还没有识别直播间"})
                     return
-                LOOP.start(float(body.get("interval", 15)), items)
+                LOOP.start(float(body.get("interval", 15)), items, expected=target)
                 log(f"轮播开始：{len(items)} 条，间隔 {LOOP.interval:.0f} 秒")
                 self._json({"ok": True})
                 return
@@ -1449,7 +2076,6 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True})
                 return
             if path == "/api/repeat/start":
-                body = self._body()
                 text = str(body.get("text", "")).strip()
                 emoticon = str(body.get("emoticon", "")).strip()
                 if not text and not emoticon:
@@ -1458,19 +2084,18 @@ class Handler(BaseHTTPRequestHandler):
                 if not CFG.get("room_id"):
                     self._json({"ok": False, "message": "还没有识别直播间"})
                     return
-                REPEAT.start(text, float(body.get("interval", 10)), emoticon,
-                             str(body.get("emo_name", "") or "").strip())
-                shown = (emo_content or "表情") if emoticon else text
-                log(f"悬浮窗自动发送开始：{shown}，间隔 {REPEAT.interval:.0f} 秒")
+                emo_name = str(body.get("emo_name", "") or "").strip()
+                REPEAT.start(text, float(body.get("interval", 10)), emoticon, emo_name, expected=target)
+                shown = (emo_name or "表情") if emoticon else text
+                log(f"自动发送开始：{shown}，间隔 {REPEAT.interval:.0f} 秒")
                 self._json({"ok": True, "interval": REPEAT.interval})
                 return
             if path == "/api/repeat/stop":
                 REPEAT.stop()
-                log("悬浮窗自动发送已停止")
+                log("自动发送已停止")
                 self._json({"ok": True})
                 return
             if path == "/api/listen/start":
-                body = self._body()
                 if not CFG.get("room_id"):
                     self._json({"ok": False, "message": "还没有识别直播间"})
                     return
@@ -1480,7 +2105,7 @@ class Handler(BaseHTTPRequestHandler):
                 cd = float(body.get("cooldown", 60) or 60)
                 emo = str(body.get("emoticon", "") or "").strip()
                 mode = str(body.get("mode", "echo") or "echo").strip()
-                LISTENER.start(CFG["room_id"], w, th, cd, texts, emo, mode)
+                LISTENER.start(target[0], w, th, cd, texts, emo, mode, expected=target)
                 if mode == "echo":
                     what = f"复读文字（同一条出现 {th} 次）"
                 elif mode == "echo_emoticon":
@@ -1498,22 +2123,25 @@ class Handler(BaseHTTPRequestHandler):
                     self._json({"ok": False, "message": "找不到悬浮窗脚本 float.ps1"})
                     return
                 try:
-                    logf = open(os.path.join(WEB_DIR, "float_log.txt"), "w",
-                                encoding="utf-8", errors="replace")
-                    subprocess.Popen(
-                        ["powershell", "-NoProfile", "-WindowStyle", "Hidden",
-                         "-ExecutionPolicy", "Bypass", "-File", ps1],
-                        stdout=logf, stderr=logf,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
+                    with open(os.path.join(WEB_DIR, "float_log.txt"), "w",
+                              encoding="utf-8", errors="replace") as logf:
+                        subprocess.Popen(
+                            ["powershell", "-NoProfile", "-WindowStyle", "Hidden",
+                             "-ExecutionPolicy", "Bypass", "-File", ps1],
+                            stdout=logf, stderr=logf,
+                            env=dict(os.environ, BILI_TOOLBOX_PORT=str(self.server.server_port)),
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
                     log("悬浮窗已启动")
                     self._json({"ok": True})
                 except Exception as e:
                     self._json({"ok": False, "message": f"启动失败：{e}"})
                 return
             if path == "/api/listen/config":
-                body = self._body()
-                with LISTENER.lock:
+                with _cfg_lock, LISTENER.lock:
+                    if target != _send_target():
+                        self._json({"ok": False, "message": "直播间或账号已变更，请重新确认"})
+                        return
                     if body.get("window") is not None:
                         LISTENER.window = max(3.0, float(body["window"]))
                     if body.get("threshold") is not None:
@@ -1540,21 +2168,61 @@ class Handler(BaseHTTPRequestHandler):
                         f"冷却 {LISTENER.cooldown:.0f} 秒，跟发 {what}")
                 self._json({"ok": True})
                 return
+            if path == "/api/gif/defaults":
+                body = self._body()
+                with _cfg_lock:
+                    options = _gif_options(body.get("gif"))
+                    _commit_config(gif=options)
+                log("表情包抓取的默认参数已保存")
+                self._json({"ok": True, "gif": options})
+                return
+            if path == "/api/gif/start":
+                self._json(GIFJOB.start(self._body()))
+                return
+            if path == "/api/gif/stop":
+                self._json(GIFJOB.stop())
+                return
             if path == "/api/listen/stop":
                 LISTENER.stop()
                 log("弹幕监听已停止")
                 self._json({"ok": True})
                 return
+            if path == "/api/autofill/start":
+                body = self._body()
+                rid = int(body.get("room_id") or 0)
+                if not rid:
+                    self._json({"ok": False, "message": "缺少房间号"})
+                    return
+                info = room_info_cached(rid, ttl=30)
+                if info.get("live", 0) != 0:
+                    self._json({"ok": False, "message": "这个直播间正在直播，只在未开播时补满"})
+                    return
+                if _today_count(rid) >= AUTO_SEND_LIMIT:
+                    self._json({"ok": False, "message": f"今天已经发满 {AUTO_SEND_LIMIT} 条了"})
+                    return
+                try:
+                    AUTOFILL.start(rid, float(body.get("interval", 60) or 60))
+                except ValueError as e:
+                    self._json({"ok": False, "message": str(e)})
+                    return
+                log(f"[补满] 开始给 {info.get('anchor') or rid} 补满，每 {int(AUTOFILL.interval)} 秒随机表情")
+                self._json({"ok": True, **AUTOFILL.status()})
+                return
+            if path == "/api/autofill/stop":
+                AUTOFILL.stop()
+                log("[补满] 已停止")
+                self._json({"ok": True})
+                return
             self._send(404, b"not found", "text/plain")
+        except (TypeError, ValueError) as e:
+            self._json({"ok": False, "message": str(e)})
         except Exception as e:
             log(f"POST {path} 出错：{e}")
             self._json({"ok": False, "message": str(e)}, 500)
 
     # ---------- 状态 ----------
     def status_payload(self):
-        info = None
-        if CFG.get("room_id"):
-            info = room_info_cached(int(CFG["room_id"]))
+        info = _live_snapshot(int(CFG.get("room_id") or 0))
         return {
             "ok": True,
             "logged_in": bool(CFG.get("cookie")),
@@ -1563,81 +2231,115 @@ class Handler(BaseHTTPRequestHandler):
             "short_id": CFG.get("short_id", 0),
             "room_title": CFG.get("room_title", ""),
             "anchor": CFG.get("anchor", ""),
-            "room_live": (info or {}).get("live", 0),
+            "room_live": info.get("live"),
             "room_online": (info or {}).get("online", 0),
             "presets": CFG.get("presets", []),
             "loop_interval": CFG.get("loop_interval", 15),
+            "auto_interval": CFG.get("auto_interval", 10),
+            "listen_cfg": CFG.get("listen_cfg", {}),
             "loop_running": LOOP.running,
             "loop_count": LOOP.count,
             "repeat_running": REPEAT.running,
             "repeat_count": REPEAT.count,
             "limit": AUTO_SEND_LIMIT,
             "listen": LISTENER.status(),
+            "autofill": AUTOFILL.status(),
         }
 
 
-def pick_port(start=8765, tries=20) -> int:
-    for p in range(start, start + tries):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                s.bind(("127.0.0.1", p))
-                return p
-            except OSError:
-                continue
-    raise RuntimeError("找不到可用端口")
+def _port_file():
+    key = hashlib.sha256(os.path.normcase(BASE_DIR).encode("utf-8")).hexdigest()[:16]
+    return os.path.join(tempfile.gettempdir(), f"bili-toolbox-{key}.port")
+
+
+def _remembered_port():
+    try:
+        with open(_port_file(), "r", encoding="ascii") as f:
+            port = int(f.read(10))
+        if 8765 <= port < 8785:
+            return port
+    except (ValueError, OSError):
+        pass
+    return 8765
 
 
 def already_running(port: int) -> bool:
+    # 仅检查工具箱自身的首页标识，无需查询房间、账号或使用代理。
+    from http.client import HTTPConnection
+    conn = HTTPConnection("127.0.0.1", port, timeout=.7)
     try:
-        r = requests.get(f"http://127.0.0.1:{port}/api/status", timeout=0.8)
-        return r.status_code == 200
+        conn.request("GET", "/")
+        response = conn.getresponse()
+        return (response.status == 200 and
+                response.getheader("Server", "").startswith("BiliDanmaku/") and
+                APP_NAME.encode("utf-8") in response.read(2048))
     except Exception:
         return False
+    finally:
+        conn.close()
+
+
+def _local_server():
+    # 直接让 HTTPServer 绑定，避免探测空闲端口后到正式启动之间出现竞争。
+    for port in range(8765, 8785):
+        httpd = None
+        try:
+            httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler, bind_and_activate=False)
+            httpd.allow_reuse_address = False
+            if os.name == "nt":
+                httpd.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            httpd.server_bind()
+            httpd.server_activate()
+            return httpd
+        except OSError:
+            if httpd is not None:
+                httpd.server_close()
+    raise RuntimeError("没有可用的本地端口（8765–8784）")
 
 
 def main():
-    if already_running(8765):
-        webbrowser.open("http://127.0.0.1:8765/")
-        print("=" * 62)
-        print("  检测到助手已经在运行，已为你打开控制台。")
-        print("")
-        print("  如果你刚更新过程序、但界面还是旧的：")
-        print("  请先关掉之前那个黑色窗口（或任务管理器里结束 python.exe），")
-        print("  然后再重新双击「启动.bat」。")
-        print("=" * 62)
-        input("按回车关闭本窗口...")
-        return
+    import toolbox_console as console
+    global _console_output
+    browser = "--no-browser" not in sys.argv
+    managed = browser and "--managed-console" in sys.argv
+    window = console.configure(APP_NAME, os.path.join(WEB_DIR, "app.ico"), managed)
+    _console_output = console.log_line
+    for port in dict.fromkeys((_remembered_port(), 8765)):
+        if already_running(port):
+            url = f"http://127.0.0.1:{port}/"
+            if browser:
+                console.open_edge(url, None, APP_NAME)
+            print("  " + APP_NAME + " 已在运行  " + url, flush=True)
+            return
 
-    port = pick_port()
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    httpd = _local_server()
+    httpd.set_theme = console.set_theme
     httpd.daemon_threads = True
+    port = httpd.server_port
     url = f"http://127.0.0.1:{port}/"
-
-    banner = f"""
-  ┌──────────────────────────────────────────────┐
-  │        B 站直播弹幕助手  已启动              │
-  │                                              │
-  │   控制台地址：{url:<32s}│
-  │   关闭本窗口即退出                           │
-  └──────────────────────────────────────────────┘
-"""
     try:
-        print(banner, flush=True)
-    except Exception:
+        with open(_port_file(), "w", encoding="ascii") as f:
+            f.write(str(port))
+    except OSError:
         pass
-
-    if "--no-browser" not in sys.argv:
-        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     try:
+        console.banner(url, CFG.get("uname"), GIF_OUT_ROOT)
+        if browser:
+            console.open_edge(url, window, APP_NAME)
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\n已退出。")
+        print("\n   已退出。")
     finally:
         LOOP.stop()
         REPEAT.stop()
         LISTENER.stop()
+        GIFJOB.stop()
         httpd.server_close()
+        try:
+            if _remembered_port() == port:
+                os.remove(_port_file())
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
@@ -1645,4 +2347,7 @@ if __name__ == "__main__":
         main()
     except Exception:
         traceback.print_exc()
-        input("\n启动失败，按回车关闭...")
+        if "--managed-console" in sys.argv and sys.stdin.isatty():
+            input("\n启动失败，按回车关闭…")
+        sys.exit(1)
+

@@ -1,992 +1,183 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="referrer" content="no-referrer">
-<title>B站直播弹幕助手</title>
-<style>
-  :root{
-    --bg:#0e1014; --card:#171a21; --card2:#1e222b; --line:#2a2f3a;
-    --txt:#e6e8ec; --dim:#8b93a1; --pink:#fb7299; --blue:#00aeec;
-    --ok:#2ecc71; --warn:#f0b429; --err:#ff5c5c;
-  }
-  *{box-sizing:border-box;margin:0;padding:0}
-  body{
-    background:radial-gradient(1000px 500px at 15% -10%,#1b2030 0%,var(--bg) 55%);
-    color:var(--txt); font-family:"Microsoft YaHei","Segoe UI",system-ui,sans-serif;
-    font-size:13px; line-height:1.5; min-height:100vh; padding:14px;
-  }
-  .wrap{max-width:880px;margin:0 auto;background:var(--card);border:1px solid var(--line);
-    border-radius:14px;box-shadow:0 12px 40px rgba(0,0,0,.35)}
-  .sect{padding:10px 16px;border-bottom:1px solid var(--line)}
-  .sect:last-child{border-bottom:none}
-
-  /* 顶栏 */
-  header{display:flex;align-items:center;gap:10px;padding:9px 16px;border-bottom:1px solid var(--line)}
-  .logo{width:26px;height:26px;border-radius:8px;background:linear-gradient(135deg,var(--pink),var(--blue));
-    display:flex;align-items:center;justify-content:center;font-weight:700;font-size:12px;color:#fff;flex:none}
-  h1{font-size:14px;font-weight:600}
-  .spacer{flex:1}
-
-  button{font-family:inherit;font-size:12.5px;cursor:pointer;border-radius:8px;border:1px solid var(--line);
-    background:var(--card2);color:var(--txt);padding:6px 12px;transition:.15s;white-space:nowrap}
-  button:hover{background:#262b36;border-color:#3a4150}
-  button:active{transform:translateY(1px)}
-  button:disabled{opacity:.4;cursor:not-allowed}
-  button.primary{background:linear-gradient(135deg,var(--pink),#ff8bb0);border:none;color:#fff;font-weight:600}
-  button.primary:hover{filter:brightness(1.08)}
-  button.blue{background:rgba(0,174,236,.14);border-color:rgba(0,174,236,.4);color:var(--blue)}
-  button.danger{background:rgba(255,92,92,.12);border-color:rgba(255,92,92,.38);color:var(--err)}
-  button.ghost{background:transparent}
-  button.sm{padding:4px 9px;font-size:11.5px;border-radius:6px}
-  button.icon{padding:6px 9px;font-size:15px;line-height:1}
-
-  input{font-family:inherit;font-size:13px;background:#11141a;border:1px solid var(--line);
-    border-radius:8px;color:var(--txt);padding:8px 11px;outline:none;width:100%}
-  input:focus{border-color:var(--pink);box-shadow:0 0 0 3px rgba(251,114,153,.1)}
-  select{font-family:inherit;font-size:12px;background:#11141a;border:1px solid var(--line);
-    border-radius:7px;color:var(--txt);padding:5px 6px;outline:none;max-width:108px}
-  select:focus{border-color:var(--pink)}
-
-  .badge{font-size:11.5px;padding:2px 8px;border-radius:20px;background:var(--card2);color:var(--dim);
-    border:1px solid var(--line);white-space:nowrap}
-  .badge.on{color:var(--ok);border-color:rgba(46,204,113,.4);background:rgba(46,204,113,.1)}
-  .badge.off{color:var(--warn);border-color:rgba(240,180,41,.35);background:rgba(240,180,41,.08)}
-  .badge.live{color:var(--pink);border-color:rgba(251,114,153,.4);background:rgba(251,114,153,.1)}
-
-  /* 房间行 */
-  .roomline{display:flex;align-items:center;gap:9px;min-height:28px}
-  .histline{display:flex;align-items:center;gap:8px;margin-top:9px;flex-wrap:wrap}
-  .hist-list{display:flex;gap:6px;flex-wrap:wrap}
-  .hist-chip{background:#171b23;border:1px solid var(--line);color:var(--muted);
-    border-radius:999px;padding:3px 10px;font-size:12px;cursor:pointer;font-family:inherit;
-    max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;transition:.15s}
-  .hist-chip:hover{color:var(--txt);border-color:#3a4150}
-  .hist-chip.on{background:rgba(251,114,153,.14);border-color:rgba(251,114,153,.5);color:var(--pink)}
-  .room-name{font-weight:600;font-size:13.5px}
-  .room-sub{color:var(--dim);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .room-id{font-family:Consolas,monospace;color:var(--blue);font-size:12px}
-
-  /* 输入行 */
-  .sendline{display:flex;align-items:center;gap:8px}
-  .sendline input{flex:1}
-  .counter{font-size:11.5px;color:var(--dim);font-family:Consolas,monospace;min-width:38px;text-align:right}
-  .counter.over{color:var(--err)}
-  .subline{display:flex;align-items:center;gap:8px;margin-top:7px}
-  .hint{font-size:11.5px;color:var(--dim)}
-
-  /* 预设 */
-  .chips{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px;scrollbar-width:thin;flex:1}
-  .chips::-webkit-scrollbar{height:4px}
-  .chips::-webkit-scrollbar-thumb{background:#333a47;border-radius:2px}
-  .chip{display:inline-flex;align-items:center;gap:5px;background:var(--card2);border:1px solid var(--line);
-    border-radius:16px;padding:4px 7px 4px 12px;font-size:12.5px;cursor:pointer;transition:.15s;
-    flex:0 0 auto;white-space:nowrap}
-  .chip:hover{border-color:var(--pink);background:rgba(251,114,153,.08)}
-  .chip .x{opacity:.35;font-size:13px;padding:0 3px;line-height:1}
-  .chip .x:hover{opacity:1;color:var(--err)}
-  .chip input[type=checkbox]{accent-color:var(--pink);margin:0;width:13px;height:13px}
-  .chip.empty{color:var(--dim);cursor:default;border-style:dashed}
-
-  /* 轮播行 */
-  .loopline{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
-  .numin{width:56px;text-align:center;padding:5px 6px}
-
-  /* tab */
-  .tabbar{display:flex;gap:16px;margin-bottom:7px;align-items:center}
-  .tab{font-size:12.5px;color:var(--dim);cursor:pointer;padding-bottom:3px;
-    border-bottom:2px solid transparent;transition:.15s}
-  .tab:hover{color:var(--txt)}
-  .tab.active{color:var(--txt);border-bottom-color:var(--pink)}
-
-  /* 收集到的表情 */
-  .emochips{display:flex;gap:6px;overflow-x:auto;padding:0 0 8px;align-items:center}
-  .emochips::-webkit-scrollbar{height:4px}
-  .emochips::-webkit-scrollbar-thumb{background:#333a47;border-radius:2px}
-  .emochips .ec{flex:0 0 auto;background:var(--card2);border:1px solid var(--line);border-radius:14px;
-    padding:3px 9px;font-size:12px;cursor:pointer;white-space:nowrap;transition:.15s}
-  .emochips .ec:hover{border-color:var(--pink);background:rgba(251,114,153,.08)}
-  .emochips .ec .n{color:var(--dim);font-size:11px;margin-left:4px}
-
-  /* 日志 */
-  .logbox{background:#0b0d11;border:1px solid var(--line);border-radius:8px;padding:8px 10px;
-    height:112px;overflow-y:auto;font-family:Consolas,"Courier New",monospace;font-size:11.5px;
-    line-height:1.7;color:#9aa3b2;white-space:pre-wrap;word-break:break-all}
-  .logbox .ok{color:var(--ok)}
-  .logbox .bad{color:var(--err)}
-  .logbox::-webkit-scrollbar{width:5px}
-  .logbox::-webkit-scrollbar-thumb{background:#333a47;border-radius:3px}
-
-  /* 表情面板 */
-  .emo-wrap{position:relative;flex:none}
-  .emo-panel{position:absolute;left:0;top:36px;width:420px;max-width:80vw;background:#1b1f27;
-    border:1px solid #333a47;border-radius:12px;box-shadow:0 18px 50px rgba(0,0,0,.65);
-    display:none;z-index:30;overflow:hidden}
-  .emo-panel.show{display:block}
-  .emo-tabs{display:flex;gap:4px;padding:8px 10px 0;border-bottom:1px solid #2a2f3a;overflow-x:auto}
-  .emo-tab{font-size:12px;padding:5px 10px;border-radius:7px 7px 0 0;cursor:pointer;color:var(--dim);
-    white-space:nowrap;border:1px solid transparent;border-bottom:none}
-  .emo-tab.active{color:var(--txt);background:#252a34;border-color:#333a47}
-  .emo-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(44px,1fr));gap:4px;
-    padding:10px;max-height:210px;overflow-y:auto}
-  .emo-item{display:flex;align-items:center;justify-content:center;height:44px;border-radius:7px;
-    cursor:pointer;transition:.12s;background:#151920}
-  .emo-item:hover{background:#2a303c}
-  .emo-item img{max-width:38px;max-height:38px;object-fit:contain}
-  .emo-loading{padding:24px;text-align:center;color:var(--dim);font-size:12px;grid-column:1/-1}
-
-  /* 登录弹窗 */
-  .mask{position:fixed;inset:0;background:rgba(6,8,12,.84);backdrop-filter:blur(4px);
-    display:none;align-items:center;justify-content:center;z-index:50}
-  .mask.show{display:flex}
-  .modal{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:24px 26px;
-    width:320px;text-align:center;box-shadow:0 24px 60px rgba(0,0,0,.6)}
-  .modal h3{font-size:15px;margin-bottom:5px}
-  .modal p{font-size:12px;color:var(--dim);margin-bottom:16px}
-  .qrbox{width:190px;height:190px;margin:0 auto 14px;background:#fff;border-radius:10px;
-    display:flex;align-items:center;justify-content:center;padding:9px;position:relative}
-  .qrbox canvas,.qrbox img{width:100%;height:100%;display:block}
-  .qrbox .mask-layer{position:absolute;inset:0;background:rgba(255,255,255,.94);border-radius:10px;
-    display:none;flex-direction:column;align-items:center;justify-content:center;gap:9px;color:#333;font-size:12.5px}
-  .qrbox.expired .mask-layer{display:flex}
-  .status-line{font-size:12px;color:var(--dim);min-height:18px;margin-bottom:12px}
-
-  #toast{position:fixed;left:50%;bottom:30px;transform:translate(-50%,16px);background:#22262f;
-    border:1px solid var(--line);color:var(--txt);padding:9px 18px;border-radius:9px;font-size:12.5px;
-    opacity:0;pointer-events:none;transition:.25s;z-index:99;box-shadow:0 10px 30px rgba(0,0,0,.5)}
-  #toast.show{opacity:1;transform:translate(-50%,0)}
-  #toast.ok{border-color:rgba(46,204,113,.5)}
-  #toast.err{border-color:rgba(255,92,92,.5)}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" href="/favicon.ico">
+  <title>B站小工具箱</title>
+  <script src="/appearance.js"></script>
+  <link rel="stylesheet" href="/toolbox.css">
 </head>
 <body>
-<div class="wrap">
-
-  <header>
-    <div class="logo">弹</div>
-    <h1>B站直播弹幕助手</h1>
-    <span id="loginBadge" class="badge off">未登录</span>
-    <div class="spacer"></div>
-    <button class="blue sm" id="btnFloat" title="打开置顶小窗，边看直播边发">悬浮窗</button>
-    <button class="ghost sm" id="btnLogout" style="display:none">退出登录</button>
-  </header>
-
-  <!-- 直播间 -->
-  <div class="sect">
-    <div class="roomline">
-      <span id="roomName" class="room-name">未识别直播间</span>
-      <span id="roomTitle" class="room-sub"></span>
-      <span id="roomId" class="room-id"></span>
-      <span id="roomLive"></span>
-      <div class="spacer"></div>
-      <button class="sm" id="btnDetect">识别</button>
-      <input id="manualInput" placeholder="或粘链接/房间号" style="width:150px;padding:5px 9px;font-size:12px">
-      <button class="ghost sm" id="btnManual">设定</button>
+<svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+  <defs>
+    <symbol id="ic-chat" viewBox="0 0 24 24"><path d="M5 4h14a3 3 0 0 1 3 3v9a3 3 0 0 1-3 3h-7l-5 3v-3H5a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3Z"/><path d="M7 9h10M7 14h6"/></symbol>
+    <symbol id="ic-pic" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="9" cy="9" r="1.6"/><path d="m3 17 4-3 4 3 5-6 5 5"/></symbol>
+    <symbol id="ic-layer" viewBox="0 0 24 24"><path d="M8 19H5a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3h13a3 3 0 0 1 3 3v3"/><rect x="10" y="11" width="12" height="10" rx="2"/><path d="m6 7 3 3M6 10V7h3"/></symbol>
+    <symbol id="ic-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18Z" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="ic-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2"/><path d="M12 2v4m0 12v4M2 12h4m12 0h4"/></symbol>
+    <symbol id="ic-smile" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M8 9h.1m7.9 0h.1M8 14q4 5 8 0"/></symbol>
+    <symbol id="ic-send" viewBox="0 0 24 24"><path d="m2 10 20-8-8 20-3-9-9-3ZM11 13 21 3"/></symbol>
+    <symbol id="ic-plus" viewBox="0 0 24 24"><path d="M5 12h14M12 5v14"/></symbol>
+    <symbol id="ic-pulse" viewBox="0 0 24 24"><path d="M3 10v4m4-9v14m5-16v18m5-15v12m4-8v4"/></symbol>
+    <symbol id="ic-repeat" viewBox="0 0 24 24"><path d="M3 11V9a4 4 0 0 1 4-4h13m-4-3 4 3-4 3M21 13v2a4 4 0 0 1-4 4H4m4-3-4 3 4 3"/></symbol>
+    <symbol id="ic-folder" viewBox="0 0 24 24"><path d="M2 7V5a2 2 0 0 1 2-2h6l3 3h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7Zm0 3h20"/></symbol>
+    <symbol id="ic-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+  </defs>
+</svg>
+<header class="top">
+  <div class="brand"><img src="/avatar_hazel.png" alt="" width="38" height="38"><h1>B站小工具箱</h1></div>
+  <nav aria-label="工具切换">
+    <button data-page="live" aria-pressed="true"><svg><use href="#ic-chat"/></svg>弹幕助手</button>
+    <button data-page="gif" aria-pressed="false"><svg><use href="#ic-pic"/></svg>表情包抓取</button>
+  </nav>
+  <div class="account">
+    <button id="btnFloat" title="打开置顶悬浮窗"><svg><use href="#ic-layer"/></svg><span>悬浮窗</span></button>
+    <div class="theme-wrap">
+      <button id="themeToggle" aria-label="切换主题" title="切换主题" aria-expanded="false" aria-controls="themes"><svg><use href="#ic-theme"/></svg><span>主题</span><svg class="chev"><use href="#ic-down"/></svg></button>
+      <div id="themes" hidden></div>
     </div>
-    <div class="histline" id="histRow" style="display:none">
-      <span class="hint">最近看过</span>
-      <div class="hist-list" id="histList"></div>
-      <button class="ghost sm" id="btnHistClear" title="清空浏览记录" style="margin-left:auto;padding:2px 8px;font-size:11px">清空</button>
-    </div>
+    <button id="loginBadge" class="badge off">扫码登录</button>
+    <button id="btnLogout" style="display:none">退出登录</button>
   </div>
-
-  <!-- 发送 -->
-  <div class="sect">
-    <div class="sendline">
-      <div class="emo-wrap">
-        <button class="icon" id="btnEmo" title="表情">☺</button>
-        <div class="emo-panel" id="emoPanel">
-          <div class="emo-tabs" id="emoTabs"></div>
-          <div class="emo-grid" id="emoGrid"><div class="emo-loading">正在加载表情…</div></div>
+</header>
+<main>
+  <div class="scene" aria-hidden="true">
+    <svg viewBox="0 0 660 177" preserveAspectRatio="xMaxYMid meet" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <linearGradient id="tvBody" x2=".3" y2="1"><stop stop-color="#a9ecff"/><stop offset="1" stop-color="#3bb5ef"/></linearGradient>
+        <linearGradient id="tvShade" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#419fe4"/><stop offset="1" stop-color="#6867cd"/></linearGradient>
+        <linearGradient id="screen" x2="0" y2="1"><stop stop-color="#fff"/><stop offset="1" stop-color="#eef9ff"/></linearGradient>
+        <linearGradient id="pinkBubble" x2="0" y2="1"><stop stop-color="#ffaecc"/><stop offset="1" stop-color="#f6669a"/></linearGradient>
+        <pattern id="dots" width="13" height="13" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1.7" fill="#fff" opacity=".56"/></pattern>
+      </defs>
+      <path fill="url(#dots)" d="M144 14h219v130H144zM556 72h123v100H556z"/>
+      <g fill="#fff" opacity=".46"><path d="M74 177q29-51 85-34a56 56 0 0 1 97-28q37-28 76-13 47-21 88 15l18 60Z"/><path d="M505 157q21-50 69-38 31-62 86-53v111H505z"/></g>
+      <g stroke="white" fill="none" stroke-width="2.6" stroke-linecap="round" opacity=".86">
+        <path d="M76 94Q103 38 215 56T366 86Q384 90 397 80" stroke-dasharray="6 10"/>
+        <path d="M536 121q80-21 70-68" stroke-dasharray="5 9"/>
+        <path d="M537 27v18m-9-9h18M289 84v14m-7-7h14M647 32v10m-5-5h10"/>
+      </g>
+      <g transform="translate(186 41) rotate(-14)">
+        <path d="m0 4 71 2-41 44-5-25Z" fill="#fff"/><path d="M25 25 71 6 35 31 30 50Z" fill="#77bfea"/><path d="m35 31 36-25-13 44Z" fill="#e4f8ff"/>
+      </g>
+      <g transform="translate(314 28) rotate(6)">
+        <path d="M15 0h42q15 0 15 15v18q0 15-15 15H34L20 60l1-12h-6Q0 48 0 33V15Q0 0 15 0Z" fill="#d15e9d" opacity=".5" transform="translate(0 4)"/>
+        <path d="M15 0h42q15 0 15 15v18q0 15-15 15H34L20 60l1-12h-6Q0 48 0 33V15Q0 0 15 0Z" fill="url(#pinkBubble)"/>
+        <path d="M36 37C29 31 15 21 24 14q6-5 12 2 6-7 12-2c9 7-5 17-12 23Z" fill="#fff"/>
+      </g>
+      <g transform="translate(400 51) rotate(-8 72 50)">
+        <ellipse fill="#488edc" opacity=".19" cx="65" cy="116" rx="94" ry="9"/>
+        <g stroke="#3984c0" stroke-width="10" stroke-linecap="round"><path d="M57 10 37-19M90 12l24-27"/><path d="M27 91v13m89-13v13"/></g>
+        <path d="M57 9 37-20M90 10l24-27" stroke="#72d2fc" stroke-width="5" stroke-linecap="round"/>
+        <rect x="7" y="6" width="150" height="96" rx="25" fill="url(#tvShade)"/>
+        <rect width="149" height="96" rx="23" fill="url(#tvBody)" stroke="#f0fcff" stroke-width="3"/>
+        <rect x="11" y="11" width="127" height="74" rx="16" fill="#3694c9"/>
+        <rect x="13" y="15" width="123" height="69" rx="14" fill="url(#screen)"/>
+        <path d="M39 45v7m59-11 11 6-11 6M62 55q6 9 13 0 7 9 13-1" stroke="#2c669a" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        <g fill="#ffa0bb"><ellipse cx="36" cy="63" rx="8" ry="4"/><ellipse cx="110" cy="62" rx="8" ry="4"/></g>
+      </g>
+      <g transform="translate(564 22) rotate(8)">
+        <path d="M10 0h45q10 0 10 10v14q0 10-10 10H22l-9 9v-9h-3Q0 34 0 24V10Q0 0 10 0Z" fill="#fff"/>
+        <g fill="#65b8ec"><circle cx="16" cy="17" r="3.8"/><circle cx="32" cy="17" r="3.8"/><circle cx="48" cy="17" r="3.8"/></g>
+      </g>
+      <g fill="#ffdc75"><path d="m372 105 5 11 12 1-9 8 2 12-10-6-11 6 2-12-9-8 12-1zM603 106l4 11 11 4-11 5-4 11-4-11-11-5 11-4Z"/></g>
+    </svg>
+  </div>
+  <div id="livePage">
+    <section class="cover room">
+      <div class="room-meta"><strong id="roomName">未识别直播间</strong><span id="roomLive"></span><span id="roomId"></span><span id="roomTitle"></span></div>
+      <div class="room-controls">
+        <button class="blue" id="btnDetect"><svg><use href="#ic-target"/></svg>识别直播间</button>
+        <div class="manual"><input id="manualInput" aria-label="直播间链接或房间号" placeholder="粘贴直播间链接或房间号"><button id="btnManual">设定</button></div>
+      </div>
+      <div class="histline" id="histRow" style="display:none"><span>最近看过</span><div class="hist-list" id="histList"></div><button id="btnHistClear">清空</button></div>
+    </section>
+    <div class="board">
+      <div class="workbench">
+        <section class="paper composer">
+          <div class="heading"><h2><svg><use href="#ic-chat"/></svg>发送弹幕</h2><span class="hint">发送间隔至少 3 秒</span></div>
+          <div class="chatbox">
+            <input id="msg" autocomplete="off" aria-label="弹幕内容" placeholder="输入想说的话，按回车发送…">
+            <div class="composer-actions">
+              <div class="emo-wrap">
+                <button id="btnEmo" title="打开表情，点击表情直接发送"><svg><use href="#ic-smile"/></svg>表情</button>
+                <div class="emo-panel" id="emoPanel"><div class="emo-tabs" id="emoTabs"></div><div class="emo-grid" id="emoGrid"><div class="emo-loading">正在加载表情…</div></div></div>
+              </div>
+              <span id="counter" class="counter">0/20</span>
+              <button id="btnSend" class="primary"><svg><use href="#ic-send"/></svg>发送</button>
+            </div>
+          </div>
+          <div class="presets-top"><h3>常用弹幕</h3><span class="hint">点击发送，勾选参与轮播</span><div class="add-preset"><input id="newPreset" placeholder="新增文案" aria-label="新增常用弹幕"><button id="btnAddPreset"><svg><use href="#ic-plus"/></svg>添加</button></div></div>
+          <div class="chips" id="presetList"></div>
+        </section>
+        <section class="paper today">
+          <div class="heading"><h2><svg><use href="#ic-pulse"/></svg>今日弹幕</h2><span class="hint" id="todayHint">按零点统计 · 每天最多 10 条</span></div>
+          <div id="todayList" class="today-list"><div class="hint">加载中…</div></div>
+        </section>
+        <div class="bottom-grid">
+          <section class="paper settings">
+            <h2><svg><use href="#ic-repeat"/></svg>定时发送</h2>
+            <div class="routine"><div class="line"><h3>预设轮播</h3><span class="badge off" id="loopBadge">已停止</span><span class="hint" id="loopStat"></span></div>
+              <div class="line"><label>每 <input id="loopInterval" type="number" min="5" max="600" value="15"> 秒</label><button class="pale" id="btnLoopStart">开始</button><button class="danger" id="btnLoopStop" disabled>停止</button></div></div>
+            <div class="routine"><div class="line"><h3>自动发送</h3><span class="badge off" id="autoBadge">已停止</span><span class="hint" id="autoInfo"></span></div>
+              <div class="line"><label>每 <input id="autoInterval" type="number" min="5" max="600" value="10"> 秒</label><button class="pale" id="btnAutoStart">开始</button><button class="danger" id="btnAutoStop" disabled>停止</button></div></div>
+            <p class="hint">自动发送使用输入框文字，留空时使用上次点选的表情。</p>
+          </section>
+          <section class="paper settings listen">
+            <div class="line"><h2><svg><use href="#ic-pulse"/></svg>监听与跟发</h2><span class="badge off" id="listenBadge">未开启</span></div>
+            <div class="line"><label for="lisMode">跟发方式</label><select id="lisMode"><option value="echo">复读热门弹幕</option><option value="echo_emoticon">复读热门表情</option><option value="text">固定文字</option><option value="emoticon">固定表情</option></select>
+              <input id="lisText" placeholder="文字内容" aria-label="固定文字" style="display:none">
+              <select id="lisEmo" aria-label="固定表情" style="display:none"><option value="">选表情</option></select></div>
+            <div class="line"><label for="lisThreshold" id="lisThLabel">10 秒内同一条出现</label><input id="lisThreshold" type="number" min="2" max="200" value="3"><span id="lisThUnit">次就跟发</span></div>
+            <div class="line"><label for="lisCooldown">冷却时间</label><input id="lisCooldown" type="number" min="10" max="600" value="60"><span>秒</span></div>
+            <div class="line"><button class="pale" id="btnListenStart">开始监听</button><button class="danger" id="btnListenStop" disabled>停止</button></div>
+            <p class="hint"><span id="listenRate"></span> <span id="listenAuto"></span></p>
+          </section>
         </div>
       </div>
-      <input id="msg" placeholder="输入弹幕，回车发送（最多 20 字）" maxlength="20">
-      <span class="counter" id="counter">0/20</span>
-      <button class="primary" id="btnSend">发送</button>
-    </div>
-    <div class="subline">
-      <span class="hint">回车发送 · 表情点一下直接发出 · 两条之间至少间隔 3 秒</span>
-    </div>
-  </div>
-
-  <!-- 预设 -->
-  <div class="sect">
-    <div class="sendline">
-      <span class="hint" style="flex:none">预设</span>
-      <div class="chips" id="presetList"></div>
-      <input id="newPreset" placeholder="新增文案" style="width:100px;padding:5px 9px;font-size:12px;flex:none">
-      <button class="ghost sm" id="btnAddPreset">添加</button>
+      <aside class="paper activity">
+        <div class="tabbar"><button class="tab active" data-tab="stream">弹幕流</button><button class="tab" data-tab="log">运行日志</button><span id="streamCount" class="hint"></span></div>
+        <div class="emochips" id="emoChips" style="display:none"></div>
+        <div class="logbox" id="streambox"><div class="streamempty">暂无弹幕</div></div>
+        <div class="logbox" id="logbox" style="display:none"></div>
+      </aside>
     </div>
   </div>
-
-  <!-- 轮播 -->
-  <div class="sect">
-    <div class="loopline">
-      <span class="hint">轮播</span>
-      <input id="loopInterval" type="number" min="5" max="600" value="15" class="numin">
-      <span class="hint">秒</span>
-      <button class="blue sm" id="btnLoopStart">开始</button>
-      <button class="danger sm" id="btnLoopStop" disabled>停止</button>
-      <span class="badge off" id="loopBadge">已停止</span>
-      <span class="hint" id="loopStat"></span>
-      <div class="spacer"></div>
-      <span class="hint">勾选预设后循环发送</span>
-    </div>
-    <div class="loopline" style="margin-top:7px">
-      <span class="hint">自动发送</span>
-      <input id="autoInterval" type="number" min="5" max="600" value="10" class="numin">
-      <span class="hint">秒</span>
-      <button class="blue sm" id="btnAutoStart">开始</button>
-      <button class="danger sm" id="btnAutoStop" disabled>停止</button>
-      <span class="badge off" id="autoBadge">已停止</span>
-      <span class="hint" id="autoInfo"></span>
-      <div class="spacer"></div>
-      <span class="hint">发输入框内容；输入框空着就发最近点的那个表情</span>
+  <div id="gifPage" hidden>
+    <section class="cover search">
+      <div class="room-meta"><strong>表情包抓取</strong><span class="badge" id="gifBadge">空闲</span></div>
+      <div class="room-controls"><input id="gifKeyword" aria-label="搜索关键词" placeholder="输入角色名或主题，多个关键词用逗号分隔"><button class="primary" id="btnGifStart">开始抓取</button><button class="danger" id="btnGifStop" disabled>停止</button></div>
+    </section>
+    <div class="gallery-board">
+      <section class="paper parameters"><div class="heading"><h2>抓取设置</h2><button id="btnGifSave" class="subtle">存为默认</button></div>
+        <label>目标张数<input id="gifTarget" type="number" min="5" max="500" value="100"></label>
+        <label>每个视频的评论页数<input id="gifPages" type="number" min="1" max="10" value="3"></label>
+        <label>换视频间隔（秒）<input id="gifGap" type="number" min="5" max="60" value="15"></label>
+        <label>每批视频数<input id="gifBatch" type="number" min="1" max="20" value="5"></label>
+        <label>批次间休息（秒）<input id="gifRest" type="number" min="0" max="900" value="200"></label>
+      </section>
+      <section class="paper gallery">
+        <div class="heading"><h2><svg><use href="#ic-pic"/></svg>抓取结果</h2><button id="btnGifLog">日志</button><button class="pale" id="btnGifOpen"><svg><use href="#ic-folder"/></svg>打开目录</button></div>
+        <div id="gifInfo" class="hint"></div><div class="bar"><i id="gifBar"></i></div><div id="gifStat" class="hint"></div>
+        <div class="logbox giflog" id="gifLogBox"></div>
+        <div class="gifgrid" id="gifGrid"><div class="gifempty">还没有抓取结果</div></div>
+      </section>
     </div>
   </div>
-
-  <!-- 弹幕监听 -->
-  <div class="sect">
-    <div class="loopline">
-      <span class="hint">监听</span>
-      <button class="blue sm" id="btnListenStart">开始监听</button>
-      <button class="danger sm" id="btnListenStop" disabled>停止</button>
-      <span class="badge off" id="listenBadge">未开启</span>
-      <span class="hint" id="listenRate">—</span>
-      <div class="spacer"></div>
-      <span class="hint" id="lisThLabel">10 秒内同一条出现</span>
-      <input id="lisThreshold" type="number" min="2" max="200" value="3" class="numin">
-      <span class="hint" id="lisThUnit">次就跟发</span>
-    </div>
-    <div class="loopline" style="margin-top:7px">
-      <span class="hint">冷却</span>
-      <input id="lisCooldown" type="number" min="10" max="600" value="60" class="numin">
-      <span class="hint">秒</span>
-      <span class="hint" style="margin-left:10px">跟发</span>
-      <select id="lisMode">
-        <option value="echo">复读热门弹幕</option>
-        <option value="echo_emoticon">复读热门表情</option>
-        <option value="text">固定文字</option>
-        <option value="emoticon">固定表情</option>
-      </select>
-      <input id="lisText" placeholder="文字内容" style="width:140px;padding:5px 9px;font-size:12px;display:none">
-      <select id="lisEmo" title="选一个表情" style="display:none">
-        <option value="">选表情</option>
-      </select>
-      <span class="hint" id="listenAuto"></span>
-    </div>
-  </div>
-
-  <!-- 弹幕流 / 日志 -->
-  <div class="sect">
-    <div class="tabbar">
-      <span class="tab active" data-tab="stream">弹幕流</span>
-      <span class="tab" data-tab="log">运行日志</span>
-      <span class="hint" id="streamCount"></span>
-    </div>
-    <div class="emochips" id="emoChips" style="display:none"></div>
-    <div class="logbox" id="streambox"></div>
-    <div class="logbox" id="logbox" style="display:none"></div>
-  </div>
-
-</div>
-
-<!-- 登录弹窗 -->
-<div class="mask" id="loginMask">
+</main>
+<div class="mask" id="loginMask" role="dialog" aria-label="扫码登录" aria-modal="true">
   <div class="modal">
-    <h3>扫码登录 B 站</h3>
-    <p>手机 B 站 App 扫一扫，确认后即可发送弹幕</p>
-    <div class="qrbox" id="qrbox">
-      <div id="qrTarget"></div>
-      <div class="mask-layer">
-        <span>二维码已过期</span>
-        <button class="sm" id="btnRefreshQR">刷新二维码</button>
-      </div>
-    </div>
+    <h2>扫码登录 B 站</h2><p>在哔哩哔哩 App 中扫码确认</p>
+    <div class="qrbox" id="qrbox"><div id="qrTarget"></div><div class="mask-layer"><span>二维码已过期</span><button id="btnRefreshQR" class="blue">刷新二维码</button></div></div>
     <div class="status-line" id="qrStatus">正在获取二维码…</div>
-    <button class="ghost sm" id="btnCloseLogin">关闭</button>
+    <button id="btnCloseLogin">关闭</button>
   </div>
 </div>
-
-<div id="toast"></div>
-
-<script src="qrcode.min.js"></script>
-<script>
-  if (typeof QRCode === 'undefined') {
-    document.write('<script src="https://cdn.staticfile.org/qrcodejs/1.0.0/qrcode.min.js"><\/script>');
-  }
-</script>
-<script>
-/* ================= 基础 ================= */
-const $ = id => document.getElementById(id);
-const ORIGIN = location.origin;
-let STATE = {};
-
-function toast(msg, type=''){
-  const t = $('toast');
-  t.textContent = msg;
-  t.className = 'show ' + type;
-  clearTimeout(t._t);
-  t._t = setTimeout(()=>{ t.className=''; }, 2400);
-}
-
-async function api(path, body){
-  const opt = body === undefined ? {} : {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify(body)
-  };
-  const r = await fetch(path, opt);
-  if(!r.ok){
-    let m = '请求失败';
-    try{ m = (await r.json()).message || m; }catch(e){}
-    throw new Error(m);
-  }
-  return r.json();
-}
-
-function esc(s){ return String(s).replace(/[&<>"]/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
-function fmt(n){ return n >= 10000 ? (n/10000).toFixed(1)+'万' : String(n); }
-
-/* ================= 状态 ================= */
-async function refresh(){
-  try{
-    STATE = await api('/api/status');
-    render();
-  }catch(e){}
-}
-
-function render(){
-  const lb = $('loginBadge');
-  if(STATE.logged_in){
-    lb.className = 'badge on';
-    lb.textContent = STATE.uname ? `已登录 · ${STATE.uname}` : '已登录';
-    lb.style.cursor = 'default';
-    lb.onclick = null;
-    $('btnLogout').style.display = '';
-  }else{
-    lb.className = 'badge off';
-    lb.textContent = '未登录 · 点此扫码';
-    lb.style.cursor = 'pointer';
-    lb.onclick = openLogin;
-    $('btnLogout').style.display = 'none';
-  }
-
-  if(STATE.room_id){
-    $('roomName').textContent = STATE.anchor || '未知主播';
-    $('roomTitle').textContent = STATE.room_title ? '· ' + STATE.room_title : '';
-    $('roomId').textContent = '#' + (STATE.short_id || STATE.room_id);
-    $('roomLive').innerHTML = STATE.room_live === 1
-      ? `<span class="badge live">直播中 ${STATE.room_online?fmt(STATE.room_online):''}</span>`
-      : '<span class="badge">未开播</span>';
-  }else{
-    $('roomName').textContent = '未识别直播间';
-    $('roomTitle').textContent = '';
-    $('roomId').textContent = '';
-    $('roomLive').innerHTML = '';
-  }
-
-  renderPresets(STATE.presets || []);
-
-  $('loopBadge').className = 'badge ' + (STATE.loop_running ? 'on' : 'off');
-  $('loopBadge').textContent = STATE.loop_running ? '运行中' : '已停止';
-  $('btnLoopStart').disabled = STATE.loop_running;
-  $('btnLoopStop').disabled = !STATE.loop_running;
-  $('loopStat').textContent = STATE.loop_running
-    ? `已发 ${STATE.loop_count}/${STATE.limit || 10} 条` : '';
-  if(!STATE.loop_running && STATE.loop_interval && document.activeElement !== $('loopInterval')){
-    $('loopInterval').value = STATE.loop_interval;
-  }
-
-  // 自动发送（和悬浮窗共用同一个状态，两边都会同步）
-  $('autoBadge').className = 'badge ' + (STATE.repeat_running ? 'on' : 'off');
-  $('autoBadge').textContent = STATE.repeat_running ? '运行中' : '已停止';
-  $('btnAutoStart').disabled = STATE.repeat_running;
-  $('btnAutoStop').disabled = !STATE.repeat_running;
-  $('autoInfo').textContent = STATE.repeat_running
-    ? `已发 ${STATE.repeat_count}/${STATE.limit || 10} 条` : '';
-
-  if(STATE.room_id) loadEmoOptions();
-  loadHistory();
-}
-
-/* ================= 预设 ================= */
-const checked = new Set();
-let presets = [];
-let lastPresetKey = '';
-
-function renderPresets(list){
-  presets = list;
-  const box = $('presetList');
-  const key = list.join('\u0001');
-  if(key === lastPresetKey && box.children.length) return;
-  lastPresetKey = key;
-
-  if(!list.length){
-    box.innerHTML = '<span class="chip empty">还没有预设，右边加一条</span>';
-    return;
-  }
-  box.innerHTML = list.map((t,i)=>`
-    <span class="chip" data-i="${i}">
-      <input type="checkbox" data-check="${i}" ${checked.has(t)?'checked':''}>
-      <span class="txt">${esc(t)}</span>
-      <span class="x" data-del="${i}">×</span>
-    </span>`).join('');
-
-  box.querySelectorAll('.chip').forEach(el=>{
-    el.addEventListener('click', ev=>{
-      const i = +el.dataset.i;
-      if(ev.target.dataset.del !== undefined){ ev.stopPropagation(); removePreset(i); return; }
-      if(ev.target.dataset.check !== undefined) return;
-      sendDanmaku(list[i]);
-    });
-  });
-  box.querySelectorAll('input[data-check]').forEach(cb=>{
-    cb.addEventListener('change', ()=>{
-      const t = list[+cb.dataset.check];
-      cb.checked ? checked.add(t) : checked.delete(t);
-    });
-  });
-}
-
-async function savePresets(arr){
-  try{
-    const r = await api('/api/presets', {presets: arr});
-    STATE.presets = r.presets;
-    lastPresetKey = '';
-    renderPresets(r.presets);
-  }catch(e){ toast(e.message,'err'); }
-}
-
-function removePreset(i){
-  const arr = presets.slice();
-  const removed = arr.splice(i,1)[0];
-  checked.delete(removed);
-  savePresets(arr);
-}
-
-$('btnAddPreset').onclick = ()=>{
-  const v = $('newPreset').value.trim();
-  if(!v) return;
-  if(presets.includes(v)){ toast('已经有了'); return; }
-  $('newPreset').value = '';
-  savePresets([...presets, v]);
-};
-$('newPreset').addEventListener('keydown', e=>{ if(e.key==='Enter') $('btnAddPreset').click(); });
-
-/* ================= 发送 ================= */
-function updateCounter(){
-  const n = $('msg').value.length;
-  $('counter').textContent = `${n}/20`;
-  $('counter').className = 'counter' + (n>=20?' over':'');
-}
-
-async function sendDanmaku(text){
-  text = (text||'').trim();
-  if(!text){ toast('先写点什么','err'); return; }
-  if(!STATE.logged_in){ toast('请先扫码登录','err'); openLogin(); return; }
-  if(!STATE.room_id){ toast('请先识别直播间','err'); return; }
-  try{
-    const r = await api('/api/danmaku/send', {text});
-    toast(r.message, r.ok ? 'ok' : 'err');
-    if(r.ok) refresh();
-  }catch(e){ toast(e.message,'err'); }
-}
-
-$('btnSend').onclick = ()=> sendDanmaku($('msg').value);
-$('msg').addEventListener('keydown', e=>{
-  if(e.key === 'Enter' && !e.isComposing){ e.preventDefault(); sendDanmaku($('msg').value); }
-});
-$('msg').addEventListener('input', updateCounter);
-
-/* ================= 直播间 ================= */
-$('btnDetect').onclick = async ()=>{
-  const b = $('btnDetect');
-  b.disabled = true; b.textContent = '识别中';
-  try{
-    const r = await api('/api/room/detect', {});
-    toast(`已识别：${r.anchor||''} ${r.short_id}`,'ok');
-    emoLoaded = false;
-    await refresh();
-  }catch(e){ toast(e.message,'err'); }
-  finally{ b.disabled = false; b.textContent = '识别'; }
-};
-
-$('btnManual').onclick = async ()=>{
-  const v = $('manualInput').value.trim();
-  if(!v){ toast('输入链接或房间号','err'); return; }
-  try{
-    const r = await api('/api/room/set', {input:v});
-    toast(`已设定：${r.anchor||''} ${r.short_id}`,'ok');
-    $('manualInput').value = '';
-    emoLoaded = false;
-    await refresh();
-  }catch(e){ toast(e.message,'err'); }
-};
-$('manualInput').addEventListener('keydown', e=>{ if(e.key==='Enter') $('btnManual').click(); });
-
-/* ================= 表情 ================= */
-let emoPackages = [];
-let emoLoaded = false;
-let emoRoom = 0;
-let lastEmo = null;      // 最近点过的表情，自动发送时用它
-
-async function loadEmoticons(force){
-  if(!STATE.room_id){ toast('先识别直播间','err'); return; }
-  if(emoLoaded && emoRoom === STATE.room_id && !force) return;
-  $('emoGrid').innerHTML = '<div class="emo-loading">正在加载表情…</div>';
-  try{
-    const r = await api('/api/emoticons?room_id=' + STATE.room_id);
-    if(!r.ok){
-      $('emoGrid').innerHTML = `<div class="emo-loading">${esc(r.message||'加载失败')}</div>`;
-      return;
-    }
-    emoPackages = r.packages || [];
-    emoRoom = STATE.room_id;
-    emoLoaded = true;
-    renderEmo(0);
-  }catch(e){
-    $('emoGrid').innerHTML = `<div class="emo-loading">加载失败：${esc(e.message)}</div>`;
-  }
-}
-
-function renderEmo(idx){
-  const tabs = $('emoTabs');
-  tabs.innerHTML = emoPackages.map((p,i)=>
-    `<div class="emo-tab ${i===idx?'active':''}" data-i="${i}">${esc(p.pkg)}</div>`).join('');
-  tabs.querySelectorAll('.emo-tab').forEach(t=>{
-    // 必须阻止冒泡：重建 DOM 后点击目标已不在文档里，会被"点空白关闭"误判
-    t.onclick = (ev)=>{ ev.stopPropagation(); renderEmo(+t.dataset.i); };
-  });
-  const pkg = emoPackages[idx];
-  if(!pkg){ $('emoGrid').innerHTML = '<div class="emo-loading">没有表情</div>'; return; }
-  $('emoGrid').innerHTML = pkg.items.map((e,i)=>
-    `<div class="emo-item" data-i="${i}" title="${esc(e.name)}">
-       <img src="${e.url}" loading="lazy" alt="${esc(e.name)}">
-     </div>`).join('');
-  $('emoGrid').querySelectorAll('.emo-item').forEach(el=>{
-    el.onclick = ()=> sendEmoji(pkg.items[+el.dataset.i]);
-  });
-}
-
-async function sendEmoji(e){
-  if(!STATE.logged_in){ toast('请先扫码登录','err'); openLogin(); return; }
-  if(!STATE.room_id){ toast('先识别直播间','err'); return; }
-  lastEmo = e;   // 记住它，自动发送时可以直接用
-  try{
-    // msg 填表情名，emoticon_unique 填编号，两个都要
-    const r = await api('/api/danmaku/send', {emoticon: e.unique, emo_content: e.name});
-    toast(r.ok ? `已发送表情 ${e.name}` : r.message, r.ok ? 'ok' : 'err');
-    if(r.ok) $('emoPanel').classList.remove('show');
-  }catch(err){ toast(err.message,'err'); }
-}
-
-$('btnEmo').onclick = async (ev)=>{
-  ev.stopPropagation();
-  const p = $('emoPanel');
-  const willShow = !p.classList.contains('show');
-  p.classList.toggle('show');
-  if(willShow) await loadEmoticons(false);
-};
-
-document.addEventListener('click', e=>{
-  const p = $('emoPanel');
-  if(p.classList.contains('show') && !p.contains(e.target) && e.target.id !== 'btnEmo'){
-    p.classList.remove('show');
-  }
-});
-
-/* ================= 弹幕监听 ================= */
-let listenTimer = null;
-let lastEmoKey = '';
-
-async function refreshListen(){
-  try{
-    const st = await api('/api/listen/status');
-    const on = st.running;
-    $('listenBadge').className = 'badge ' + (on ? 'on' : 'off');
-    $('listenBadge').textContent = on ? '监听中' : '未开启';
-    $('btnListenStart').disabled = on;
-    $('btnListenStop').disabled = !on;
-    $('listenRate').textContent = on
-      ? `${st.rate} 条 / ${st.window.toFixed(0)} 秒 · 累计 ${st.total}`
-      : '';
-    $('listenAuto').textContent = st.auto_count
-      ? `已跟发 ${st.auto_count}/${st.limit || 10} 条`
-      : (st.mode === 'echo' ? '跟发：复读文字'
-        : st.mode === 'echo_emoticon' ? '跟发：复读表情'
-        : st.emoticon ? '跟发：固定表情' : '');
-    $('streamCount').textContent = st.total ? `累计 ${st.total} 条` : '';
-    // 阈值/冷却由用户自己控制，不用后端值覆盖（避免刚改完又被刷回去）
-    // 冷却同理，交给用户自己填
-    // 收集到的表情（别人在这直播间发成功的，格式一定对）
-    const chips = $('emoChips');
-    const emos = st.emoticons || [];
-    const emoKey = emos.map(e=>e.unique).join('|');
-    if(emoKey !== lastEmoKey){
-      lastEmoKey = emoKey;
-      if(emos.length){
-        chips.style.display = '';
-        chips.innerHTML = '<span class="hint" style="flex:none">可用表情</span>' +
-          emos.map(e=>`<span class="ec" data-u="${esc(e.unique)}" data-c="${esc(e.content)}" title="${esc(e.unique)}">${esc(e.name || e.content)}<span class="n">${e.count}</span></span>`).join('');
-        chips.querySelectorAll('.ec').forEach(el=>{
-          el.onclick = async ()=>{
-            try{
-              const r = await api('/api/danmaku/send',
-                                   {emoticon: el.dataset.u, emo_content: el.dataset.c});
-              toast(r.ok ? '表情已发送' : r.message, r.ok ? 'ok' : 'err');
-            }catch(e){ toast(e.message,'err'); }
-          };
-        });
-      }else{
-        chips.style.display = 'none';
-      }
-    }
-
-    // 弹幕流
-    const box = $('streambox');
-    if(box.style.display !== 'none'){
-      const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
-      box.innerHTML = (st.stream || []).map(l=>`<div>${esc(l)}</div>`).join('')
-        || '<div style="color:#5b6371">还没有收到弹幕（点「开始监听」后显示）</div>';
-      if(atBottom) box.scrollTop = box.scrollHeight;
-    }
-  }catch(e){}
-}
-
-// 跟发方式切换：复读 / 固定文字 / 固定表情
-function updateListenModeUI(){
-  const m = $('lisMode').value;
-  $('lisText').style.display = m === 'text' ? '' : 'none';
-  $('lisEmo').style.display = m === 'emoticon' ? '' : 'none';
-  if(m === 'echo'){
-    $('lisThLabel').textContent = '10 秒内同一条出现';
-    $('lisThUnit').textContent = '次就跟发';
-  }else if(m === 'echo_emoticon'){
-    $('lisThLabel').textContent = '10 秒内同一个表情出现';
-    $('lisThUnit').textContent = '次就跟发';
-  }else{
-    $('lisThLabel').textContent = '10 秒内超过';
-    $('lisThUnit').textContent = '条自动跟发';
-  }
-  // 阈值数值不动，完全由用户自己填
-}
-
-$('btnListenStart').onclick = async ()=>{
-  if(!STATE.room_id){ toast('先识别直播间','err'); return; }
-  const mode = $('lisMode').value;
-  const th = Math.max(2, parseInt($('lisThreshold').value)||3);
-  const cd = Math.max(10, parseInt($('lisCooldown').value)||60);
-  const one = $('lisText').value.trim();
-  const emo = $('lisEmo').value;
-  const texts = one ? [one] : (presets || []);
-  if(mode === 'text' && !texts.length){
-    toast('固定文字模式要先填一句，或者加个预设','err'); return;
-  }
-  if(mode === 'emoticon' && !emo){ toast('先选一个表情','err'); return; }
-  try{
-    await api('/api/listen/start', {window: 10, threshold: th, cooldown: cd,
-                                    texts, emoticon: mode === 'emoticon' ? emo : '', mode});
-    const desc = mode === 'echo' ? `同一条出现 ${th} 次就复读`
-               : mode === 'echo_emoticon' ? `同一个表情出现 ${th} 次就复读`
-               : mode === 'emoticon' ? '超频就发表情'
-               : '超频就发文字';
-    toast(`监听已开启：${desc}，冷却 ${cd} 秒`, 'ok');
-    refreshListen();
-  }catch(e){ toast(e.message,'err'); }
-};
-
-$('btnListenStop').onclick = async ()=>{
-  try{ await api('/api/listen/stop', {}); toast('监听已停止'); refreshListen(); }
-  catch(e){ toast(e.message,'err'); }
-};
-
-// 参数改动实时同步到正在运行的监听（不用停止再开）
-// 记住上次填的监听参数，重开页面不用重填
-function saveListenCfg(){
-  try{
-    localStorage.setItem('bili_listen_cfg', JSON.stringify({
-      th: $('lisThreshold').value,
-      cd: $('lisCooldown').value,
-      mode: $('lisMode').value,
-      text: $('lisText').value,
-    }));
-  }catch(e){}
-}
-function loadListenCfg(){
-  try{
-    const s = JSON.parse(localStorage.getItem('bili_listen_cfg') || '{}');
-    if(s.th) $('lisThreshold').value = s.th;
-    if(s.cd) $('lisCooldown').value = s.cd;
-    if(s.mode) $('lisMode').value = s.mode;
-    if(s.text) $('lisText').value = s.text;
-  }catch(e){}
-}
-
-async function syncListenConfig(){
-  saveListenCfg();
-  if($('listenBadge').textContent !== '监听中') return;
-  const mode = $('lisMode').value;
-  const th = Math.max(2, parseInt($('lisThreshold').value)||3);
-  const cd = Math.max(10, parseInt($('lisCooldown').value)||60);
-  const one = $('lisText').value.trim();
-  const emo = $('lisEmo').value;
-  const texts = one ? [one] : (presets || []);
-  if(mode === 'text' && !texts.length) return;
-  if(mode === 'emoticon' && !emo) return;
-  try{
-    await api('/api/listen/config', {window:10, threshold:th, cooldown:cd,
-                                     texts, emoticon: mode === 'emoticon' ? emo : '', mode});
-    const desc = mode === 'echo' ? `复读文字（同一条 ${th} 次）`
-               : mode === 'echo_emoticon' ? `复读表情（同一个 ${th} 次）`
-               : mode === 'emoticon' ? '发表情' : '发文字';
-    toast(`已改为${desc}`, 'ok');
-  }catch(e){ toast(e.message,'err'); }
-}
-$('lisThreshold').addEventListener('change', syncListenConfig);
-$('lisCooldown').addEventListener('change', syncListenConfig);
-$('lisText').addEventListener('change', syncListenConfig);
-$('lisEmo').addEventListener('change', syncListenConfig);
-$('lisMode').addEventListener('change', ()=>{
-  updateListenModeUI();
-  syncListenConfig();
-});
-loadListenCfg();
-updateListenModeUI();
-
-// 看过的直播间：最近的排前面
-let histSig = '';
-async function loadHistory(){
-  try{
-    const r = await api('/api/room/history');
-    if(!r.ok) return;
-    const items = (r.items || []).slice(0, 10);
-    const sig = JSON.stringify([items.map(h => h.room_id), r.current]);
-    if(sig === histSig) return;      // 没变化就不重绘，避免闪烁
-    histSig = sig;
-    if(!items.length){ $('histRow').style.display = 'none'; return; }
-    $('histRow').style.display = 'flex';
-    $('histList').innerHTML = items.map(h => {
-      const on = String(h.room_id) === String(r.current) ? ' on' : '';
-      const label = h.anchor || ('房间 ' + h.room_id);
-      return `<button class="hist-chip${on}" data-rid="${h.room_id}" title="房间 ${h.room_id}">${esc(label)}</button>`;
-    }).join('');
-    $('histList').querySelectorAll('.hist-chip').forEach(b => {
-      b.onclick = () => switchRoom(+b.dataset.rid, b.textContent);
-    });
-  }catch(e){}
-}
-
-async function switchRoom(rid, name){
-  try{
-    await api('/api/room/set', {input: String(rid)});
-    toast(`已切到 ${name}`, 'ok');
-    refresh(); loadHistory();
-  }catch(e){ toast(e.message, 'err'); }
-}
-
-$('btnHistClear').onclick = async ()=>{
-  try{
-    await api('/api/room/history/clear', {});
-    histSig = '';
-    loadHistory();
-    toast('已清空浏览记录');
-  }catch(e){ toast(e.message, 'err'); }
-};
-
-// 把表情填进监听区的下拉框（按表情包分组）
-let emoOptRoom = 0;
-async function loadEmoOptions(){
-  if(!STATE.room_id || emoOptRoom === STATE.room_id) return;
-  try{
-    const r = await api('/api/emoticons?room_id=' + STATE.room_id);
-    if(!r.ok) return;
-    const sel = $('lisEmo');
-    const keep = sel.value;
-    sel.innerHTML = '<option value="">选表情</option>' +
-      r.packages.map(p =>
-        `<optgroup label="${esc(p.pkg)}">` +
-        p.items.map(e => `<option value="${esc(e.unique)}">${esc(e.name)}</option>`).join('') +
-        '</optgroup>').join('');
-    if(keep) sel.value = keep;
-    emoOptRoom = STATE.room_id;
-  }catch(e){}
-}
-
-// tab 切换
-document.querySelectorAll('.tab').forEach(t=>{
-  t.onclick = ()=>{
-    document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));
-    t.classList.add('active');
-    const isStream = t.dataset.tab === 'stream';
-    $('streambox').style.display = isStream ? '' : 'none';
-    $('logbox').style.display = isStream ? 'none' : '';
-    if(isStream) refreshListen(); else refreshLogs();
-  };
-});
-
-/* ================= 轮播 ================= */
-$('btnLoopStart').onclick = async ()=>{
-  const items = presets.filter(t=>checked.has(t));
-  if(!items.length){ toast('先勾选至少一条预设','err'); return; }
-  const interval = Math.max(5, parseInt($('loopInterval').value)||15);
-  try{
-    await api('/api/loop/start', {interval, items});
-    toast(`轮播开始：${items.length} 条 / ${interval} 秒`,'ok');
-    refresh();
-  }catch(e){ toast(e.message,'err'); }
-};
-$('btnLoopStop').onclick = async ()=>{
-  try{ await api('/api/loop/stop', {}); toast('已停止'); refresh(); }
-  catch(e){ toast(e.message,'err'); }
-};
-$('loopInterval').addEventListener('change', ()=>{
-  $('loopInterval').value = Math.max(5, parseInt($('loopInterval').value)||15);
-});
-
-/* 自动发送：文字或表情都能循环发，和悬浮窗共用同一套状态 */
-$('btnAutoStart').onclick = async ()=>{
-  const t = $('msg').value.trim();
-  const emo = t ? '' : (lastEmo ? lastEmo.unique : '');
-  if(!t && !emo){
-    toast('先输入内容，或者点一个表情再点这里','err');
-    return;
-  }
-  const iv = Math.max(5, parseInt($('autoInterval').value)||10);
-  try{
-    await api('/api/repeat/start', {
-      text: t, emoticon: emo, interval: iv,
-      emo_name: lastEmo ? lastEmo.name : ''
-    });
-    toast(emo ? `开始循环发「${lastEmo.name}」，${iv} 秒一次`
-              : `开始循环发这段文字，${iv} 秒一次`, 'ok');
-    refresh();
-  }catch(e){ toast(e.message,'err'); }
-};
-$('btnAutoStop').onclick = async ()=>{
-  try{ await api('/api/repeat/stop', {}); toast('已停止'); refresh(); }
-  catch(e){ toast(e.message,'err'); }
-};
-$('autoInterval').addEventListener('change', ()=>{
-  $('autoInterval').value = Math.max(5, parseInt($('autoInterval').value)||10);
-});
-
-/* ================= 悬浮窗（原生半透明窗口） ================= */
-async function openFloat(){
-  try{
-    const r = await api('/api/float', {});
-    if(r.ok) toast('悬浮窗已打开，拖标题栏可移动','ok');
-    else toast(r.message || '打开失败','err');
-  }catch(e){ toast(e.message,'err'); }
-}
-
-$('btnFloat').onclick = openFloat;
-
-/* ================= 登录 ================= */
-let pollTimer = null;
-let pollFails = 0;
-
-async function openLogin(){
-  $('loginMask').classList.add('show');
-  await newQR();
-}
-
-async function newQR(){
-  $('qrbox').classList.remove('expired');
-  $('qrStatus').textContent = '正在获取二维码…';
-  $('qrTarget').innerHTML = '';
-  clearInterval(pollTimer);
-  pollFails = 0;
-  let data;
-  try{
-    data = await api('/api/login/qr', {});
-  }catch(e){ $('qrStatus').textContent = '获取失败：' + e.message; return; }
-
-  if(data.qr){
-    $('qrTarget').innerHTML = `<img src="${data.qr}" alt="二维码">`;
-  }else if(typeof QRCode !== 'undefined'){
-    new QRCode($('qrTarget'), {text:data.url, width:172, height:172, correctLevel:QRCode.CorrectLevel.M});
-  }else{
-    $('qrStatus').textContent = '二维码组件加载失败，请刷新页面';
-    return;
-  }
-  $('qrStatus').textContent = '请用手机 B 站 App 扫码';
-
-  pollTimer = setInterval(async ()=>{
-    try{
-      const r = await api('/api/login/poll', {key:data.key});
-      if(r.error){
-        $('qrStatus').textContent = '查询出错：' + r.message;
-        return;
-      }
-      if(r.code === 0){
-        clearInterval(pollTimer);
-        if(r.ok === false){
-          $('qrStatus').textContent = r.message || '登录失败，请刷新二维码重试';
-          $('qrbox').classList.add('expired');
-          toast(r.message || '登录失败','err');
-          return;
-        }
-        $('qrStatus').textContent = '登录成功';
-        toast(`登录成功${r.uname?'：'+r.uname:''}`,'ok');
-        $('loginMask').classList.remove('show');
-        refresh();
-      }else if(r.code === 86090){
-        $('qrStatus').textContent = '已扫码，请在手机上点确认';
-      }else if(r.code === 86038){
-        clearInterval(pollTimer);
-        $('qrbox').classList.add('expired');
-        $('qrStatus').textContent = '二维码已过期';
-      }else{
-        $('qrStatus').textContent = '等待扫码…';
-      }
-    }catch(e){
-      pollFails++;
-      if(pollFails >= 3) $('qrStatus').textContent = '连接失败：' + e.message;
-    }
-  }, 2000);
-}
-
-$('btnRefreshQR').onclick = newQR;
-$('btnCloseLogin').onclick = ()=>{
-  $('loginMask').classList.remove('show');
-  clearInterval(pollTimer);
-};
-
-$('btnLogout').onclick = async ()=>{
-  try{
-    await api('/api/logout', {});
-    toast('已退出登录');
-    refresh();
-  }catch(e){ toast(e.message,'err'); }
-};
-
-/* ================= 日志 ================= */
-async function refreshLogs(){
-  try{
-    const r = await api('/api/logs');
-    const box = $('logbox');
-    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
-    box.innerHTML = r.logs.map(l=>{
-      let cls = '';
-      if(/成功|已发送/.test(l)) cls='ok';
-      else if(/失败|错误|出错|拒绝|频繁/.test(l)) cls='bad';
-      return `<div class="${cls}">${esc(l)}</div>`;
-    }).join('');
-    if(atBottom) box.scrollTop = box.scrollHeight;
-  }catch(e){}
-}
-
-/* ================= 启动 ================= */
-refresh().then(()=>{
-  if(!STATE.logged_in && !location.search.includes('noauto')) openLogin();
-});
-setInterval(refresh, 4000);
-setInterval(refreshLogs, 2500);
-setInterval(refreshListen, 1500);
-refreshLogs();
-refreshListen();
-updateCounter();
-</script>
+<div id="gifBig"><img id="gifBigImg" alt="表情包大图"></div>
+<div id="toast" role="status"></div>
+<script src="/qrcode.min.js"></script>
+<script src="/toolbox.js"></script>
 </body>
 </html>

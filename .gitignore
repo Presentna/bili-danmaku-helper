@@ -12,3 +12,10 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# 抓取结果（图片体积大）
+抓取结果/
+bili_gif/输出/
+
+# 快捷方式
+*.lnk

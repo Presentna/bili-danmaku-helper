@@ -3,7 +3,19 @@ Add-Type -AssemblyName System.Drawing
 
 $ErrorActionPreference = "SilentlyContinue"
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
-$base = "http://127.0.0.1:8765"
+$toolboxPort = 8765
+$selectedPort = 0
+if ([int]::TryParse($env:BILI_TOOLBOX_PORT, [ref]$selectedPort) -and $selectedPort -ge 1 -and $selectedPort -le 65535) {
+    $toolboxPort = $selectedPort
+}
+$base = "http://127.0.0.1:$toolboxPort"
+
+function Invoke-ToolboxPost([string]$Route, [hashtable]$Payload) {
+    # Windows PowerShell 5.1 的字符串请求体可能按本机代码页编码。
+    $json = ConvertTo-Json -InputObject $Payload -Compress
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+    Invoke-RestMethod -Uri "$base/api/$Route" -Method Post -Body $bytes -ContentType "application/json; charset=utf-8" -TimeoutSec 35 -ErrorAction Stop
+}
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = "弹幕悬浮窗"
@@ -25,14 +37,14 @@ $lbl.Size = New-Object System.Drawing.Size(240, 18)
 $lbl.ForeColor = [System.Drawing.Color]::FromArgb(139,147,161)
 $form.Controls.Add($lbl)
 
-$input = New-Object System.Windows.Forms.TextBox
-$input.Location = New-Object System.Drawing.Point(12, 32)
-$input.Size = New-Object System.Drawing.Size(252, 26)
-$input.MaxLength = 20
-$input.BackColor = [System.Drawing.Color]::FromArgb(17,20,26)
-$input.ForeColor = [System.Drawing.Color]::White
-$input.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
-$form.Controls.Add($input)
+$messageBox = New-Object System.Windows.Forms.TextBox
+$messageBox.Location = New-Object System.Drawing.Point(12, 32)
+$messageBox.Size = New-Object System.Drawing.Size(252, 26)
+$messageBox.MaxLength = 20
+$messageBox.BackColor = [System.Drawing.Color]::FromArgb(17,20,26)
+$messageBox.ForeColor = [System.Drawing.Color]::White
+$messageBox.BorderStyle = [System.Windows.Forms.BorderStyle]::FixedSingle
+$form.Controls.Add($messageBox)
 
 $btnSend = New-Object System.Windows.Forms.Button
 $btnSend.Text = "发送"
@@ -96,33 +108,82 @@ $form.Controls.Add($emoPanel)
 $script:autoOn = $false
 $script:curEmo = ""
 $script:emoLoaded = $false
+$script:emoRoom = $null
+$script:roomId = 0
+$script:account = ""
+
+function Clear-ToolboxEmoticons {
+    $script:emoRoom = $null
+    $script:curEmo = ""
+    $script:emoLoaded = $false
+    $emoPanel.Visible = $false
+    foreach ($item in @($emoPanel.Controls)) {
+        if ($item.Image) { $item.Image.Dispose() }
+        $item.Dispose()
+    }
+    $emoPanel.Controls.Clear()
+}
+
+function Update-ToolboxRoom($Snapshot) {
+    $account = "$($Snapshot.logged_in)/$($Snapshot.uname)"
+    if ($script:roomId -ne $Snapshot.room_id -or $script:account -ne $account) {
+        Clear-ToolboxEmoticons
+        $script:roomId = $Snapshot.room_id
+        $script:account = $account
+    }
+    if ($script:roomId) {
+        $lbl.Text = "弹幕  ·  #$script:roomId  $($Snapshot.anchor)"
+    } else {
+        $lbl.Text = "弹幕  ·  未识别直播间"
+    }
+}
+
+function Test-ToolboxRoom {
+    if (-not $script:roomId) {
+        try {
+            $st = Invoke-RestMethod -Uri "$base/api/status" -TimeoutSec 5 -ErrorAction Stop
+            Update-ToolboxRoom $st
+        } catch { $status.Text = "无法读取房间"; return $false }
+    }
+    if (-not $script:roomId) { $status.Text = "先识别直播间"; return $false }
+    return $true
+}
 
 $btnSend.Add_Click({
-    $t = $input.Text.Trim()
+    $t = $messageBox.Text.Trim()
     if (-not $t) { $status.Text = "先输入内容"; return }
+    if (-not (Test-ToolboxRoom)) { return }
     $status.Text = "发送中..."
     try {
-        $body = @{ text = $t } | ConvertTo-Json -Compress
-        $r = Invoke-RestMethod -Uri "$base/api/danmaku/send" -Method Post -Body $body -ContentType "application/json" -TimeoutSec 15
-        if ($r.ok) { $status.Text = "已发送"; $input.Text = "" }
+        $r = Invoke-ToolboxPost "danmaku/send" @{ text = $t; room_id = $script:roomId }
+        if ($r.ok) { $status.Text = "已发送"; $messageBox.Text = "" }
         else { $status.Text = [string]$r.message }
     } catch { $status.Text = "发送失败" }
-    $input.Focus()
+    $messageBox.Focus()
 })
 
 $btnEmo.Add_Click({
     $emoPanel.Visible = -not $emoPanel.Visible
     if (-not $emoPanel.Visible) { return }
-    if ($script:emoLoaded) { $status.Text = "选个表情"; return }
+    $btnEmo.Enabled = $false
     $status.Text = "加载表情..."
     [System.Windows.Forms.Application]::DoEvents()
+    $wc = $null
     try {
-        $r = Invoke-RestMethod -Uri "$base/api/emoticons" -TimeoutSec 25
+        $st = Invoke-RestMethod -Uri "$base/api/status" -TimeoutSec 25 -ErrorAction Stop
+        Update-ToolboxRoom $st
+        if (-not $st.room_id) { $status.Text = "先识别直播间"; return }
+        $emoPanel.Visible = $true
+        if ($script:emoLoaded) { $status.Text = "选个表情"; return }
+        $room = $st.room_id
+        $script:emoRoom = $room
+        $r = Invoke-RestMethod -Uri "$base/api/emoticons?room_id=$room" -TimeoutSec 25 -ErrorAction Stop
         if (-not $r.ok) { $status.Text = [string]$r.message; return }
         $wc = New-Object System.Net.WebClient
         $n = 0
         foreach ($pkg in $r.packages) {
             foreach ($e in $pkg.items) {
+                if ($script:emoRoom -ne $room) { return }
                 try {
                     $u = $base + "/api/emoimg?u=" + [uri]::EscapeDataString($e.url)
                     $bytes = $wc.DownloadData($u)
@@ -137,9 +198,8 @@ $btnEmo.Add_Click({
                     $pb.Cursor = [System.Windows.Forms.Cursors]::Hand
                     $pb.Add_Click({
                         $script:curEmo = [string]$this.Tag
-                        $body = @{ emoticon = [string]$this.Tag } | ConvertTo-Json -Compress
                         try {
-                            $rr = Invoke-RestMethod -Uri "$base/api/danmaku/send" -Method Post -Body $body -ContentType "application/json" -TimeoutSec 15
+                            $rr = Invoke-ToolboxPost "danmaku/send" @{ emoticon = [string]$this.Tag; room_id = $script:emoRoom }
                             if ($rr.ok) { $status.Text = "表情已发" } else { $status.Text = [string]$rr.message }
                         } catch { $status.Text = "发送失败" }
                     })
@@ -152,35 +212,41 @@ $btnEmo.Add_Click({
                 } catch {}
             }
         }
-        $script:emoLoaded = $true
+        if ($script:emoRoom -ne $room) { return }
+        $script:emoLoaded = $n -gt 0
         $status.Text = "共 $n 个表情"
     } catch { $status.Text = "表情加载失败" }
+    finally {
+        if ($wc) { $wc.Dispose() }
+        $btnEmo.Enabled = $true
+    }
 })
 
 $btnAuto.Add_Click({
     if (-not $script:autoOn) {
-        $t = $input.Text.Trim()
+        $t = $messageBox.Text.Trim()
         $emo = ""
         if (-not $t) { $emo = $script:curEmo }
         if (-not $t -and -not $emo) { $status.Text = "先输入或选表情"; return }
-        $body = @{ text = $t; emoticon = $emo; interval = [int]$numInt.Value } | ConvertTo-Json -Compress
-        try { Invoke-RestMethod -Uri "$base/api/repeat/start" -Method Post -Body $body -ContentType "application/json" -TimeoutSec 20 | Out-Null } catch {}
-        Start-Sleep -Milliseconds 800
-        $ok = $false
+        if (-not (Test-ToolboxRoom)) { return }
+        $body = @{ text = $t; emoticon = $emo; interval = [int]$numInt.Value; room_id = $script:roomId }
+        if ($emo) { $body.room_id = $script:emoRoom }
         try {
-            $st = Invoke-RestMethod -Uri "$base/api/status" -TimeoutSec 8
-            if ($st.repeat_running) { $ok = $true }
-        } catch {}
-        if ($ok) {
+            $reply = Invoke-ToolboxPost "repeat/start" $body
+        } catch { $status.Text = "启动失败"; return }
+        if ($reply.ok) {
             $script:autoOn = $true
             $btnAuto.Text = "停止自动"
             $btnAuto.BackColor = [System.Drawing.Color]::FromArgb(46,204,113)
             if ($emo) { $status.Text = "自动发表情中" } else { $status.Text = "自动发文字中" }
         } else {
-            $status.Text = "启动失败"
+            $status.Text = [string]$reply.message
         }
     } else {
-        try { Invoke-RestMethod -Uri "$base/api/repeat/stop" -Method Post -Body "{}" -ContentType "application/json" -TimeoutSec 10 | Out-Null } catch {}
+        try {
+            $reply = Invoke-ToolboxPost "repeat/stop" @{}
+            if (-not $reply.ok) { $status.Text = [string]$reply.message; return }
+        } catch { $status.Text = "停止未确认"; return }
         $script:autoOn = $false
         $btnAuto.Text = "自动发送"
         $btnAuto.BackColor = [System.Drawing.Color]::FromArgb(30,34,43)
@@ -188,7 +254,7 @@ $btnAuto.Add_Click({
     }
 })
 
-$input.Add_KeyDown({
+$messageBox.Add_KeyDown({
     param($sender, $e)
     if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
         $btnSend.PerformClick()
@@ -200,7 +266,8 @@ $syncTimer = New-Object System.Windows.Forms.Timer
 $syncTimer.Interval = 3000
 $syncTimer.Add_Tick({
     try {
-        $st = Invoke-RestMethod -Uri "$base/api/status" -TimeoutSec 3
+        $st = Invoke-RestMethod -Uri "$base/api/status" -TimeoutSec 3 -ErrorAction Stop
+        Update-ToolboxRoom $st
         if ($st.repeat_running) {
             if (-not $script:autoOn) {
                 $script:autoOn = $true
@@ -218,5 +285,10 @@ $syncTimer.Add_Tick({
 })
 $syncTimer.Start()
 
-$form.Add_Shown({ $input.Focus() })
+$form.Add_Shown({ $messageBox.Focus() })
+$form.Add_FormClosed({
+    $syncTimer.Stop()
+    $syncTimer.Dispose()
+    Clear-ToolboxEmoticons
+})
 [System.Windows.Forms.Application]::Run($form)

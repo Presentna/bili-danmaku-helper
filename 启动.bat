@@ -1,59 +1,42 @@
 @echo off
+setlocal
+chcp 65001 >nul 2>&1
 cd /d "%~dp0"
-title BÕ¾Ö±²¥µ¯Ä»ÖúÊÖ
-
+title Bç«™å°å·¥å…·ç®±
 set "PY="
-
-rem 1) ÓÅÏÈÓÃ±¾»ú WorkBuddy ×Ô´øµÄ Python£¨Èç¹û´æÔÚ£©
 if exist "%USERPROFILE%\.workbuddy-ai\binaries\python\versions\3.13.12\python.exe" (
     set "PY=%USERPROFILE%\.workbuddy-ai\binaries\python\versions\3.13.12\python.exe"
 )
-
-rem 2) ·ñÔòÓÃÏµÍ³ PATH ÀïµÄ Python£¨Ìø¹ıÎ¢ÈíÉÌµêµÄÕ¼Î»³ÌĞò£©
 if not defined PY (
-    for /f "delims=" %%p in ('where python 2^>nul') do (
-        if not defined PY (
-            echo %%p | findstr /i "WindowsApps" >nul || set "PY=%%p"
-        )
+    for /f "delims=" %%p in ('where python 2^>nul ^| findstr /i /v "WindowsApps"') do (
+        if not defined PY set "PY=%%p"
     )
 )
-
 if not defined PY (
-    echo.
-    echo   [´íÎó] Ã»ÓĞÕÒµ½ Python£¬ÎŞ·¨Æô¶¯¡£
-    echo.
-    echo   ÇëÏÈ°²×° Python 3.9 »ò¸ü¸ß°æ±¾£º
-    echo     https://www.python.org/downloads/
-    echo   °²×°Ê±Îñ±Ø¹´Ñ¡ "Add python.exe to PATH"¡£
-    echo.
+    echo   æ‰¾ä¸åˆ° Pythonï¼Œè¯·å…ˆå®‰è£… Python 3.9 æˆ–æ›´é«˜ç‰ˆæœ¬å¹¶æ·»åŠ åˆ° PATHã€‚
     pause
     exit /b 1
 )
-
-echo   ÕıÔÚ¼ì²éÔËĞĞ»·¾³...
-
 "%PY%" -c "import requests, uiautomation, brotli" >nul 2>&1
 if errorlevel 1 (
-    echo   Ê×´ÎÔËĞĞ£¬ÕıÔÚ°²×°ÒÀÀµ£¨ĞèÒªÁªÍø£©£¬ÇëÉÔºò...
-    "%PY%" -m pip install --quiet --upgrade pip >nul 2>&1
+    echo   é¦–æ¬¡è¿è¡Œï¼Œæ­£åœ¨å®‰è£…ä¾èµ–â€¦
     "%PY%" -m pip install --quiet requests uiautomation brotli
     "%PY%" -c "import requests, uiautomation, brotli" >nul 2>&1
     if errorlevel 1 (
-        echo.
-        echo   [´íÎó] ÒÀÀµ°²×°Ê§°Ü£¬ÇëÊÖ¶¯Ö´ĞĞÏÂÃæÕâĞĞÃüÁî£º
-        echo     "%PY%" -m pip install requests uiautomation brotli
-        echo.
+        echo   ä¾èµ–å®‰è£…å¤±è´¥ï¼Œè¯·æ£€æŸ¥ç½‘ç»œè¿æ¥ã€‚
         pause
         exit /b 1
     )
 )
-
-echo   »·¾³¾ÍĞ÷£¬ÕıÔÚÆô¶¯...
-echo   Õâ¸öºÚÉ«´°¿Ú²»Òª¹Ø±Õ£¬¹ØµôÈí¼ş¾ÍÍË³öÁË¡£
-echo.
-
-"%PY%" "danmaku_assistant.py"
-
-echo.
-echo   ÖúÊÖÒÑÍË³ö£¬°´ÈÎÒâ¼ü¹Ø±Õ´°¿Ú¡£
-pause
+if /i "%~1"=="--no-browser" (
+    "%PY%" "danmaku_assistant.py" --no-browser
+    if errorlevel 1 exit /b 1
+    exit /b 0
+)
+rem A dedicated console can follow the Edge window without resizing shared tabs.
+if defined WT_SESSION if exist "%SystemRoot%\System32\conhost.exe" (
+    start "" "%SystemRoot%\System32\conhost.exe" "%PY%" "%~dp0danmaku_assistant.py" --managed-console
+    if not errorlevel 1 exit /b 0
+)
+"%PY%" "danmaku_assistant.py" --managed-console
+exit /b %errorlevel%
