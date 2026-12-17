@@ -229,6 +229,7 @@ def _commit_config(*, clear_login=False, **changes):
             _target_revision += 1  # 切回同一个房间也不恢复此前排队的请求。
             LOOP.stop()
             REPEAT.stop()
+            AUTOFILL.stop("直播间或登录账号已变更，补满已停止")
             LISTENER.stop()
             LISTENER.clear_room()
             with _emo_lock:
@@ -253,84 +254,158 @@ def _today_str():
     return time.strftime("%Y-%m-%d")
 
 
-def _record_send(room_id):
-    """记录今天在某个直播间发了一条弹幕（按自然日累计，跨天自动清零）。"""
+def _daily_counts(today):
+    daily = CFG.get("daily_sends")
+    if not isinstance(daily, dict) or daily.get("date") != today:
+        return {}
+    counts = daily.get("counts")
+    return counts if isinstance(counts, dict) else {}
+
+
+def _count_for(counts, room_id):
     try:
-        rid = int(room_id)
-        if not rid:
-            return
+        return max(0, int(counts.get(str(room_id), 0)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _record_send(room_id):
+    """成功发送后立即累计；写入失败时保留本次运行内的计数。"""
+    with _cfg_lock:
         today = _today_str()
-        with _cfg_lock:
-            d = CFG.get("daily_sends") or {}
-            if d.get("date") != today:
-                d = {"date": today, "counts": {}}
-            counts = d.setdefault("counts", {})
-            k = str(rid)
-            counts[k] = int(counts.get(k, 0)) + 1
-            CFG["daily_sends"] = d
+        counts = dict(_daily_counts(today))
+        counts[str(room_id)] = _count_for(counts, room_id) + 1
+        CFG["daily_sends"] = {"date": today, "counts": counts}
+        try:
             save_config(CFG)
-    except Exception:
-        pass
+            return True
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return False
 
 
 def _today_count(room_id):
-    today = _today_str()
-    d = CFG.get("daily_sends") or {}
-    if d.get("date") != today:
+    with _cfg_lock:
+        return _count_for(_daily_counts(_today_str()), room_id)
+
+
+def _room_id(value):
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
         return 0
-    return int((d.get("counts") or {}).get(str(int(room_id)), 0))
 
 
 _stats_room_cache = {}
 _stats_room_lock = threading.Lock()
+_stats_refreshing = False
+_STATS_ROOM_TTL = 120.0
+_STATS_FAILED_TTL = 20.0
+_LIVE_LABELS = {0: "未开播", 1: "直播中", 2: "轮播"}
 
 
-def _room_info_for_stats(room_id, ttl=120.0):
-    """今日统计用的独立缓存，不和主界面的单房间缓存打架。"""
-    now = time.time()
+def _cached_stats_room(room_id, max_age=_STATS_ROOM_TTL):
+    """读取当前会话和统计缓存中较新的一条，过期或查询失败保持未知。"""
+    with _room_cache_lock:
+        current = (_room_cache["ts"], _room_cache["data"]) if _room_cache["key"] == room_id else None
     with _stats_room_lock:
-        hit = _stats_room_cache.get(room_id)
-        if hit and now - hit[0] < ttl:
-            return hit[1]
+        result = _stats_room_cache.get(room_id)
+    if current and current[1] and (not result or current[0] > result[0]):
+        result = current
+    if result:
+        stamp, info = result
+        ttl = _STATS_ROOM_TTL if info.get("live") in _LIVE_LABELS else _STATS_FAILED_TTL
+        if time.time() - stamp < min(ttl, max_age):
+            return info
+    return None
+
+
+def _query_stats_room(room_id):
+    stamp = time.time()
     try:
-        info = BILI.room_info(room_id)
-    except Exception:
+        info = BILI.room_info(room_id, lookup_anchor=False)
+    except (requests.RequestException, TypeError, ValueError, OSError):
         info = {}
     with _stats_room_lock:
-        _stats_room_cache[room_id] = (time.time(), info)
+        previous = _stats_room_cache.get(room_id)
+        if previous is None or stamp >= previous[0]:
+            _stats_room_cache[room_id] = (stamp, info)
+            if len(_stats_room_cache) > 64:
+                oldest = min(_stats_room_cache, key=lambda rid: _stats_room_cache[rid][0])
+                _stats_room_cache.pop(oldest, None)
     return info
 
 
+def _refresh_stats_rooms(room_ids):
+    """同一时间仅后台更新一批房间，轮询路由立即返回已有的缓存。"""
+    global _stats_refreshing
+    if not room_ids:
+        return
+    with _stats_room_lock:
+        if _stats_refreshing:
+            return
+        _stats_refreshing = True
+
+    def refresh():
+        global _stats_refreshing
+        try:
+            for room_id in room_ids:
+                if _cached_stats_room(room_id) is None:
+                    _query_stats_room(room_id)
+        finally:
+            with _stats_room_lock:
+                _stats_refreshing = False
+
+    try:
+        threading.Thread(target=refresh, daemon=True).start()
+    except RuntimeError:
+        with _stats_room_lock:
+            _stats_refreshing = False
+
+
 def _today_stats():
-    """今日（0 点起）各直播间已发弹幕数。"""
+    """今日（本机零点起）各直播间由工具成功发送的条数。"""
     today = _today_str()
-    d = CFG.get("daily_sends") or {}
-    counts = (d.get("counts") or {}) if d.get("date") == today else {}
-    hist = CFG.get("room_history") or []
-    seen, order = set(), []
-    for h in hist:
-        if not isinstance(h, dict):
-            continue
-        rid = int(h.get("room_id", 0))
-        if rid and rid not in seen:
-            seen.add(rid)
-            order.append((rid, h.get("anchor") or ""))
-    cur = int(CFG.get("room_id") or 0)
-    if cur and cur not in seen:
-        order.insert(0, (cur, CFG.get("anchor") or ""))
-    items = []
-    for rid, anchor in order[:12]:
-        info = _room_info_for_stats(rid)
-        live = info.get("live", 0)
+    with _cfg_lock:
+        counts = dict(_daily_counts(today))
+        current = _room_id(CFG.get("room_id"))
+        anchor = CFG.get("anchor") or ""
+        history = CFG.get("room_history") or []
+    task = AUTOFILL.status()
+    names = {}
+    if isinstance(history, list):
+        for entry in history:
+            if isinstance(entry, dict) and (rid := _room_id(entry.get("room_id"))):
+                names.setdefault(rid, entry.get("anchor") or "")
+    ordered = {}
+    if current:
+        ordered[current] = anchor or names.get(current, "")
+    if task["running"]:
+        rid = task["room_id"]
+        ordered.setdefault(rid, task.get("anchor") or names.get(rid, ""))
+    for rid, name in names.items():
+        ordered.setdefault(rid, name)
+    for key in counts:
+        if (rid := _room_id(key)):
+            ordered.setdefault(rid, names.get(rid, ""))
+
+    items, stale = [], []
+    for rid, name in list(ordered.items())[:12]:
+        info = _cached_stats_room(rid)
+        if info is None:
+            stale.append(rid)
+            info = {}
+        live = info.get("live")
+        live = live if live in _LIVE_LABELS else None
         items.append({
             "room_id": rid,
-            "anchor": info.get("anchor") or anchor or "",
+            "anchor": info.get("anchor") or name,
             "room_title": info.get("title", ""),
-            "count": int(counts.get(str(rid), 0)),
+            "count": _count_for(counts, rid),
             "live": live,
-            "live_text": "未开播" if live == 0 else ("直播中" if live == 1 else "轮播"),
+            "live_text": _LIVE_LABELS.get(live, "状态未知"),
         })
-    return {"date": today, "limit": AUTO_SEND_LIMIT, "items": items}
+    _refresh_stats_rooms(stale)
+    return {"date": today, "limit": AUTO_SEND_LIMIT, "items": items, "autofill": task}
 
 
 # ---------------------------------------------------------------- B 站接口
@@ -491,22 +566,27 @@ class Bili:
             raise RuntimeError(d.get("message") or "房间号无效")
         return d["data"]["room_id"]
 
-    def room_info(self, room_id: int) -> dict:
-        out = {"room_id": room_id, "title": "", "anchor": "", "live": 0,
+    def room_info(self, room_id: int, *, lookup_anchor=True) -> dict:
+        out = {"room_id": room_id, "title": "", "anchor": "", "live": None,
                "online": 0, "area": ""}
         try:
-            r = self.s.get("https://api.live.bilibili.com/room/v1/Room/get_info",
-                           params={"room_id": room_id}, timeout=10)
+            get = self.s.get if lookup_anchor else requests.get
+            r = get("https://api.live.bilibili.com/room/v1/Room/get_info",
+                    params={"room_id": room_id}, timeout=10,
+                    headers={"User-Agent": UA, "Referer": "https://live.bilibili.com/"})
             d = r.json()
             if d.get("code") == 0:
                 data = d["data"]
                 out["title"] = data.get("title", "")
-                out["live"] = data.get("live_status", 0)
+                live = data.get("live_status")
+                out["live"] = live if type(live) is int and live in _LIVE_LABELS else None
                 out["online"] = data.get("online", 0)
                 out["area"] = data.get("area_name", "")
                 out["short_id"] = data.get("short_id", 0)
         except Exception:
             pass
+        if not lookup_anchor:
+            return out
         try:
             r = self.s.get("https://api.live.bilibili.com/live_user/v1/UserInfo/get_anchor_in_room",
                            params={"roomid": room_id}, timeout=10)
@@ -548,34 +628,41 @@ class Bili:
 
     # ---- 视频下载 ----
     def video_info(self, bvid: str) -> dict:
-        try:
-            r = self.s.get("https://api.bilibili.com/x/web-interface/view",
-                           params={"bvid": bvid}, timeout=15)
-            d = (r.json() or {}).get("data") or {}
-            pages = d.get("pages") or []
-            return {
-                "bvid": bvid,
-                "aid": d.get("aid"),
-                "cid": d.get("cid") or (pages[0].get("cid") if pages else 0),
-                "title": d.get("title", ""),
-                "duration": d.get("duration", 0),
-                "owner": (d.get("owner") or {}).get("name", ""),
-            }
-        except Exception:
-            return {}
+        r = self.s.get("https://api.bilibili.com/x/web-interface/view",
+                       params={"bvid": bvid}, timeout=(8, 12))
+        r.raise_for_status()
+        payload = r.json()
+        data = payload.get("data") if isinstance(payload, dict) and payload.get("code") == 0 else None
+        if not isinstance(data, dict):
+            raise _VideoFailure("B 站未返回视频信息，请检查视频是否公开或账号是否有权限")
+        pages = data.get("pages")
+        if isinstance(pages, list) and len(pages) > 1:
+            raise _VideoFailure("这个视频有多个分 P，当前仅支持下载单 P 视频")
+        first_page = pages[0] if isinstance(pages, list) and pages else None
+        cid = data.get("cid") or (first_page.get("cid") if isinstance(first_page, dict) else 0)
+        if not isinstance(cid, int) or isinstance(cid, bool) or cid <= 0:
+            raise _VideoFailure("B 站未返回视频编号，请检查视频是否可播放")
+        return {"cid": cid, "title": data.get("title") or bvid}
 
-    def video_playurl(self, bvid: str, cid: int, qn: int = 64) -> str:
-        try:
-            r = self.s.get("https://api.bilibili.com/x/player/playurl",
-                           params={"bvid": bvid, "cid": cid, "qn": qn,
-                                   "fnval": 1, "fourk": 0},
-                           timeout=15,
-                           headers={"Referer": f"https://www.bilibili.com/video/{bvid}/",
-                                    "User-Agent": UA})
-            durl = ((r.json() or {}).get("data") or {}).get("durl") or []
-            return durl[0].get("url", "") if durl else ""
-        except Exception:
-            return ""
+    def video_playurl(self, bvid: str, cid: int, qn: int = 64) -> dict:
+        r = self.s.get("https://api.bilibili.com/x/player/playurl",
+                       params={"bvid": bvid, "cid": cid, "qn": qn,
+                               "fnval": 1, "fourk": 0},
+                       timeout=(8, 12),
+                       headers={"Referer": f"https://www.bilibili.com/video/{bvid}/",
+                                "User-Agent": UA})
+        r.raise_for_status()
+        payload = r.json()
+        data = payload.get("data") if isinstance(payload, dict) and payload.get("code") == 0 else None
+        segments = data.get("durl") if isinstance(data, dict) else None
+        if not isinstance(segments, list) or not segments:
+            raise _VideoFailure("B 站未提供可下载的单文件，请确认账号有播放权限")
+        if len(segments) > 1:
+            raise _VideoFailure("B 站返回了分段视频，当前仅支持下载单文件视频")
+        segment = segments[0]
+        if not isinstance(segment, dict) or not segment.get("url"):
+            raise _VideoFailure("B 站未返回可用的视频下载地址")
+        return segment
 
     # ---- 发弹幕 ----
     def _wbi_key(self) -> str:
@@ -971,98 +1058,206 @@ class Repeat(_RoomTask):
 REPEAT = Repeat()
 
 
+AUTOFILL_TEXT = "（-v-）"   # 自动补满固定发送的颜文字
+
+
 class AutoFill:
-    """一键补满：针对指定未开播直播间，每 interval 秒随机发一个表情，
-    发到今日上限（AUTO_SEND_LIMIT）或房间开播/手动停止为止。"""
+    """使用同一发送队列补齐指定直播间今日条数，失败或停止后不继续发。"""
 
     def __init__(self):
         self.running = False
         self.room_id = 0
+        self.anchor = ""
         self.sent = 0
-        self.interval = 60.0
+        self.interval = 10.0
         self.limit = AUTO_SEND_LIMIT
         self.thread = None
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
+        self.phase = "idle"
+        self.message = ""
 
-    def start(self, room_id, interval=60.0):
-        with self.lock:
-            if self.running:
-                raise ValueError("补满任务正在运行，请先停止")
-            self.room_id = int(room_id)
-            self.interval = max(30.0, float(interval))
+    def start(self, room_id, interval=10.0):
+        if room_id <= 0:
+            raise ValueError("请输入有效的直播间号")
+        if not math.isfinite(interval) or interval > threading.TIMEOUT_MAX:
+            raise ValueError("发送间隔无效")
+        with _cfg_lock, self.lock:
+            if self.thread and self.thread.is_alive():
+                raise ValueError("补满任务正在停止，请稍候" if self.stop_event.is_set()
+                                 else "已有补满任务正在运行")
+            if not CFG.get("cookie"):
+                raise ValueError("请先登录 B 站")
+            today = _today_str()
+            if _count_for(_daily_counts(today), room_id) >= self.limit:
+                raise ValueError(f"该直播间今天已达到 {self.limit} 条补满上限")
+            state = _cached_stats_room(room_id) or {}
+            live = state.get("live")
+            if live is None:
+                raise ValueError("直播间状态未知，请刷新今日弹幕后重试")
+            if live != 0:
+                raise ValueError("直播或轮播中不能补满")
+            self.room_id = room_id
+            self.anchor = state.get("anchor") or ""
+            self.interval = max(10.0, interval)
             self.sent = 0
             self.stop_event = threading.Event()
-            self.thread = threading.Thread(target=self._run, daemon=True)
-            self.running = True
-            self.thread.start()
+            self.running, self.phase, self.message = True, "running", "正在确认直播间状态"
+            self.thread = threading.Thread(
+                target=self._run,
+                args=(room_id, self.interval, self.stop_event, _send_target(), today),
+                daemon=True,
+            )
+            try:
+                self.thread.start()
+            except RuntimeError:
+                self.running, self.phase, self.message = False, "error", "补满任务无法启动"
+                raise
 
-    def stop(self):
+    def stop(self, message="已停止补满"):
         with self.lock:
-            self.stop_event.set()
-            self.running = False
+            if self.running:
+                self.stop_event.set()
+                self.phase, self.message = "stopping", message
 
     def status(self):
-        return {
-            "running": self.running,
-            "room_id": self.room_id,
-            "sent": self.sent,
-            "interval": self.interval,
-            "limit": self.limit,
-            "today": _today_count(self.room_id) if self.room_id else 0,
-        }
+        with self.lock:
+            state = {
+                "running": self.running,
+                "status": self.phase,
+                "message": self.message,
+                "room_id": self.room_id,
+                "anchor": self.anchor,
+                "sent": self.sent,
+                "interval": self.interval,
+                "limit": self.limit,
+            }
+        state["today"] = _today_count(state["room_id"]) if state["room_id"] else 0
+        return state
 
-    def _run(self):
+    def _run(self, room_id, interval, stopped, target, day):
+        phase, message = "stopped", "已停止补满"
         try:
-            while not self.stop_event.is_set():
-                if _today_count(self.room_id) >= self.limit:
-                    log(f"[补满] 今日已发满 {self.limit} 条，停止")
+            while not stopped.is_set():
+                if _today_str() != day:
+                    phase, message = "stopped", "已过零点，本次补满结束"
                     break
-                info = room_info_cached(self.room_id, ttl=30)
-                if info.get("live", 0) != 0:
-                    log("[补满] 直播间已开播，停止补满")
+                if _today_count(room_id) >= self.limit:
+                    phase, message = "done", f"该直播间今日已达到 {self.limit} 条"
                     break
-                emos = emoticons_cached(self.room_id)
-                pool = []
-                for pkg in emos:
-                    for e in (pkg.get("items") or []):
-                        if e.get("unique"):
-                            pool.append(e)
-                if not pool:
-                    log("[补满] 没有可用表情，停止")
+                info = _query_stats_room(room_id)
+                if stopped.is_set():
                     break
-                emo = random.choice(pool)
-                try:
-                    with _session_lock:
-                        res = BILI.send_danmaku(self.room_id, "",
-                                                emo.get("unique", ""),
-                                                emo.get("name", ""))
-                except Exception as e:
-                    log(f"[补满] 发送出错：{e}")
-                    res = {}
-                if res.get("ok"):
+                live = info.get("live")
+                if live is None:
+                    phase, message = "error", "无法确认直播间状态，已停止补满"
+                    break
+                if live != 0:
+                    phase, message = "stopped", "直播间已开播或轮播，补满已停止"
+                    break
+                res = send_with_cooldown(AUTOFILL_TEXT, from_loop=True,
+                                         expected=target, stopped=stopped, send_room_id=room_id,
+                                         daily_limit=self.limit, daily_day=day)
+                if not res.get("ok"):
+                    message = res.get("message") or "发送失败，已停止补满"
+                    phase = "done" if res.get("limit_reached") else (
+                        "stopped" if res.get("cancelled") else "error")
+                    break
+                with self.lock:
                     self.sent += 1
-                    _record_send(self.room_id)
-                    log(f"[补满] 已发表情「{emo.get('name','')}」→ 今日 {_today_count(self.room_id)}/{self.limit}")
-                else:
-                    log(f"[补满] 发送失败：{res.get('message','')}")
-                if self.stop_event.wait(self.interval):
-                    return
+                if not res.get("count_saved", True):
+                    phase, message = "error", "弹幕已发送，但今日计数未能保存，已停止补满"
+                    break
+                if _today_count(room_id) >= self.limit:
+                    phase, message = "done", f"该直播间今日已达到 {self.limit} 条"
+                    break
+                with self.lock:
+                    if not stopped.is_set():
+                        self.message = f"已发送 {self.sent} 条，等待下次发送"
+                if stopped.wait(interval):
+                    break
+        except Exception:
+            phase, message = "error", "补满失败，请检查网络和登录状态"
         finally:
             with self.lock:
-                self.running = False
+                if self.phase == "stopping":
+                    phase, message = "stopped", self.message
+                self.running, self.phase, self.message = False, phase, message
+            log(f"[补满] {message}")
 
 
 AUTOFILL = AutoFill()
 
 
 def _parse_bvid(raw: str) -> str:
-    m = re.search(r"(BV[0-9A-Za-z]{10})", raw or "")
-    return m.group(1) if m else ""
+    match = re.search(r"(?<![0-9A-Za-z])BV[0-9A-Za-z]{10}(?![0-9A-Za-z])", raw or "")
+    return match.group() if match else ""
+
+
+class _VideoFailure(ValueError):
+    """可以安全显示给用户的视频下载错误。"""
+
+
+class _VideoStopped(Exception):
+    pass
+
+
+def _video_source_url(raw):
+    """仅接受 B 站播放接口提供的 HTTPS 媒体地址。"""
+    if not isinstance(raw, str):
+        raise _VideoFailure("B 站未返回可用的视频下载地址")
+    try:
+        url = urlparse(raw)
+        hostname = url.hostname
+        port = url.port
+    except ValueError:
+        raise _VideoFailure("B 站返回的视频下载地址无效") from None
+    roots = ("bilivideo.com", "bilivideo.cn", "bilivideo.net", "hdslb.com", "bilibili.com")
+    if (url.scheme != "https" or not hostname or url.username is not None
+            or url.password is not None or port not in (None, 443)
+            or not any(hostname == root or hostname.endswith("." + root) for root in roots)):
+        raise _VideoFailure("B 站返回了不支持的视频下载地址")
+    return url.geturl()
+
+
+def _video_size(raw):
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return max(0, raw)
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,20}", raw):
+        return int(raw)
+    return 0
+
+
+def _video_extension(header):
+    """从视频字节判断扩展名，防止错误网页或 FLV 被保存为 MP4。"""
+    if len(header) >= 9 and header[:4] == b"FLV\x01" and header[4] & 1:
+        return ".flv"
+    if len(header) >= 16 and header[4:8] == b"ftyp":
+        brand = header[8:12]
+        if brand in (b"isom", b"iso2", b"iso4", b"iso5", b"iso6", b"iso8",
+                     b"avc1", b"mp41", b"mp42", b"M4V ", b"dash"):
+            return ".mp4"
+    raise _VideoFailure("下载内容不是受支持的 MP4 或 FLV 视频")
+
+
+def _publish_video(temp_path, outdir, stem, extension):
+    for i in range(1, 1001):
+        suffix = "" if i == 1 else f" ({i})"
+        target = os.path.join(outdir, stem + suffix + extension)
+        try:
+            # Windows 同目录 rename 不会覆盖。POSIX 上用 link 获得同样的语义。
+            if os.name == "nt":
+                os.rename(temp_path, target)
+            else:
+                os.link(temp_path, target)
+            return target
+        except FileExistsError:
+            continue
+    raise _VideoFailure("下载目录内同名文件过多，请整理后重试")
 
 
 class VideoJob:
-    """B 站视频下载：BV/链接 → view → playurl(FLV/mp4) → 下载到 下载结果/"""
+    """同一时间只保留一个任务，校验完成后再发布成品。"""
 
     def __init__(self):
         self.running = False
@@ -1076,29 +1271,49 @@ class VideoJob:
         self.status = "idle"
         self.message = ""
         self.path = ""
+        self.format = ""
+        self._committed = False
 
     def start(self, raw):
+        bvid = _parse_bvid(raw)
+        if not bvid:
+            raise ValueError("请粘贴含 BV 号的完整链接，或直接输入 12 位 BV 号")
         with self.lock:
-            if self.running:
-                raise ValueError("视频正在下载中，请先停止")
-            self.bvid = ""
+            if self.running or (self.thread and self.thread.is_alive()):
+                raise ValueError("上一任务尚未退出，请稍候")
+            self.bvid = bvid
             self.title = ""
             self.total = 0
             self.done = 0
-            self.status = "running"
-            self.message = ""
+            self.status = "preparing"
+            self.message = "正在读取视频信息"
             self.path = ""
+            self.format = ""
+            self._committed = False
             self.stop_event = threading.Event()
             self.running = True
-            self.thread = threading.Thread(target=self._run, args=(raw,), daemon=True)
-            self.thread.start()
+            self.thread = threading.Thread(target=self._run, args=(bvid, self.stop_event), daemon=True)
+            try:
+                self.thread.start()
+            except Exception:
+                self.running = False
+                self.status = "error"
+                self.message = "无法启动下载任务"
+                raise
 
     def stop(self):
         with self.lock:
-            self.stop_event.set()
-            self.running = False
-            if self.status == "running":
-                self.status = "stopped"
+            if self.running and not self._committed and not self.stop_event.is_set():
+                self.stop_event.set()
+                self.status = "stopping"
+                self.message = "正在停止并清理临时文件"
+
+    def shutdown(self):
+        self.stop()
+        with self.lock:
+            thread = self.thread
+        if thread and thread.is_alive():
+            thread.join(timeout=15)
 
     def snapshot(self):
         with self.lock:
@@ -1111,65 +1326,130 @@ class VideoJob:
                 "status": self.status,
                 "message": self.message,
                 "path": self.path,
+                "filename": os.path.basename(self.path),
+                "format": self.format,
             }
 
-    def _run(self, raw):
+    @staticmethod
+    def _check_stop(stop):
+        if stop.is_set():
+            raise _VideoStopped()
+
+    def _download(self, bvid, source, output, stop):
+        from urllib.parse import urljoin
+
+        headers = {
+            "Referer": f"https://www.bilibili.com/video/{bvid}/",
+            "User-Agent": UA,
+            "Accept-Encoding": "identity",
+        }
+        url = _video_source_url(source.get("url"))
+        for _ in range(4):
+            self._check_stop(stop)
+            with requests.get(url, headers=headers, stream=True, timeout=(8, 12),
+                              allow_redirects=False) as reply:
+                self._check_stop(stop)
+                if reply.is_redirect:
+                    url = _video_source_url(urljoin(url, reply.headers.get("Location", "")))
+                    continue
+                reply.raise_for_status()
+                if reply.status_code != 200:
+                    raise _VideoFailure("视频服务器未返回完整文件")
+                length = _video_size(reply.headers.get("Content-Length"))
+                advertised = _video_size(source.get("size"))
+                total = length or advertised
+                with self.lock:
+                    self._check_stop(stop)
+                    self.total = total
+                    self.status = "running"
+                    self.message = ""
+                prefix = bytearray()
+                count = 0
+                for chunk in reply.iter_content(256 * 1024):
+                    self._check_stop(stop)
+                    if not chunk:
+                        continue
+                    if len(prefix) < 16:
+                        prefix.extend(chunk[:16 - len(prefix)])
+                        if len(prefix) == 16:
+                            _video_extension(prefix)
+                    count += len(chunk)
+                    if total and count > total:
+                        raise _VideoFailure("视频大小与服务器声明不符")
+                    output.write(chunk)
+                    with self.lock:
+                        self.done = count
+                self._check_stop(stop)
+                if not count or (total and count != total):
+                    raise _VideoFailure("视频传输不完整，请重试")
+                return _video_extension(prefix)
+        raise _VideoFailure("视频服务器重定向次数过多，请重试")
+
+    def _run(self, bvid, stop):
+        temp_path = ""
+        target = ""
+        extension = ""
+        state, message = "error", "下载未完成"
         try:
-            bvid = _parse_bvid(raw)
-            if not bvid:
-                raise ValueError("没识别出 BV 号（形如 BV1BeCDzPE1v）")
-            with self.lock:
-                self.bvid = bvid
+            self._check_stop(stop)
             info = BILI.video_info(bvid)
-            if not info.get("cid"):
-                raise ValueError("拿不到视频信息，可能视频不存在或需要登录")
-            title = info.get("title") or bvid
+            self._check_stop(stop)
+            title = str(info.get("title") or bvid)
             with self.lock:
+                self._check_stop(stop)
                 self.title = title
-            url = BILI.video_playurl(bvid, info["cid"])
-            if not url:
-                raise ValueError("拿不到播放地址")
+                self.message = "正在获取下载地址"
+            source = BILI.video_playurl(bvid, info["cid"])
+            self._check_stop(stop)
             outdir = os.path.join(BASE_DIR, "下载结果")
             os.makedirs(outdir, exist_ok=True)
-            safe = re.sub(r'[\\/:*?"<>|]+', "_", title).strip()[:80] or bvid
-            path = os.path.join(outdir, f"{safe}.mp4")
+            safe = re.sub(r'[\x00-\x1F<>:"/\\|?*]', "_", title).strip(" .")[:80].rstrip(" .")
+            stem = f"{bvid} - {safe}" if safe and safe != bvid else bvid
+            # 使用同一目录的随机临时文件，取消或失败时只清理本任务。
+            with tempfile.NamedTemporaryFile(mode="wb", prefix=".bili-", suffix=".part",
+                                             dir=outdir, delete=False) as output:
+                temp_path = output.name
+                extension = self._download(bvid, source, output, stop)
+                output.flush()
+                os.fsync(output.fileno())
             with self.lock:
-                self.path = path
-            headers = {"Referer": f"https://www.bilibili.com/video/{bvid}/", "User-Agent": UA}
-            with requests.get(url, headers=headers, stream=True, timeout=30) as r:
-                r.raise_for_status()
-                total = int(r.headers.get("content-length") or 0)
-                with self.lock:
-                    self.total = total
-                with open(path, "wb") as f:
-                    for chunk in r.iter_content(1024 * 256):
-                        if self.stop_event.is_set():
-                            raise InterruptedError()
-                        if chunk:
-                            f.write(chunk)
-                            with self.lock:
-                                self.done += len(chunk)
-            with self.lock:
-                self.status = "done"
-                self.message = f"下载完成：{os.path.getsize(path) / 1048576:.1f} MB"
-            log(f"[视频] 下载完成：{title} → {path}")
-        except InterruptedError:
-            with self.lock:
-                self.status = "stopped"
-                self.message = "已停止"
-            log("[视频] 下载已停止")
-        except Exception as e:
-            with self.lock:
-                self.status = "error"
-                self.message = str(e)
-            log(f"[视频] 下载失败：{e}")
+                self._check_stop(stop)
+                target = _publish_video(temp_path, outdir, stem, extension)
+                # 完成已经提交，晚到的停止请求不再将成品标记为取消。
+                state, message = "done", "下载完成"
+                self._committed = True
+        except _VideoStopped:
+            state, message = "stopped", "已停止下载"
+        except _VideoFailure as exc:
+            message = str(exc)
+        except requests.RequestException:
+            message = "连接 B 站失败或视频传输中断，请重试"
+        except OSError:
+            message = "无法写入下载目录，请检查可用空间或目录权限"
+        except Exception as exc:
+            log(f"[视频] 下载异常（{type(exc).__name__}）")
         finally:
+            if temp_path:
+                try:
+                    os.remove(temp_path)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    log("[视频] 未能清理本任务的临时文件")
             with self.lock:
+                if stop.is_set() and state != "done":
+                    state, message = "stopped", "已停止下载"
+                self.status = state
+                self.message = message
+                self.path = target
+                self.format = extension[1:].upper() if target else ""
+                if target and not self.total:
+                    self.total = self.done
                 self.running = False
+            log(f"[视频] {bvid} · {message}")
 
 
 VIDEOJOB = VideoJob()
-
 
 # ---------------------------------------------------------------- 弹幕监听
 
@@ -1639,13 +1919,15 @@ _last_send = [0.0]
 
 
 def send_with_cooldown(text: str, from_loop: bool = False, emoticon: str = "",
-                       emo_content: str = "", *, expected=None, stopped=None) -> dict:
+                       emo_content: str = "", *, expected=None, stopped=None,
+                       send_room_id=None, daily_limit=None, daily_day=None) -> dict:
     target = expected if expected is not None else _send_target()
     stopped = stopped if stopped is not None else threading.Event()
     cancelled = {"ok": False, "cancelled": True, "message": "任务已停止或房间、账号已变更，已取消发送"}
     if target != _send_target() or stopped.is_set():
         return cancelled
-    if not target[0]:
+    room_id = target[0] if send_room_id is None else send_room_id
+    if not room_id:
         return {"ok": False, "message": "还没有识别直播间"}
     text = (text or "").strip()
     if not emoticon:
@@ -1664,12 +1946,31 @@ def send_with_cooldown(text: str, from_loop: bool = False, emoticon: str = "",
         with _session_lock:
             if target != _send_target() or stopped.is_set():
                 return cancelled
-            res = BILI.send_danmaku(target[0], text, emoticon, emo_content)
+            if daily_limit is not None:
+                if not CFG.get("cookie"):
+                    return {"ok": False, "message": "登录已失效，已停止补满"}
+                if _today_str() != daily_day:
+                    return {**cancelled, "message": "已过零点，本次补满结束"}
+                if _today_count(room_id) >= daily_limit:
+                    return {"ok": False, "limit_reached": True,
+                            "message": f"该直播间今日已达到 {daily_limit} 条"}
+                live = (_cached_stats_room(room_id, max_age=30.0) or {}).get("live")
+                if live is None:
+                    return {"ok": False, "message": "直播间状态已过期，已停止补满"}
+                if live != 0:
+                    return {**cancelled, "message": "直播间已开播或轮播，补满已停止"}
+            if stopped.is_set():
+                return cancelled
+            res = BILI.send_danmaku(room_id, text, emoticon, emo_content)
             _last_send[0] = time.monotonic()
+            if res.get("ok"):
+                saved = _record_send(room_id)
+                if not saved:
+                    log("[今日弹幕] 写入计数失败，已保留本次运行内的统计")
+                if daily_limit is not None:
+                    res = {**res, "count_saved": saved}
     shown = (emo_content or "表情") if emoticon else text
     log(f"[发送] {shown} → {res.get('message')}")
-    if res.get("ok"):
-        _record_send(target[0])
     return res
 
 
@@ -2047,12 +2348,6 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json({"ok": False, "message": "还没有抓取结果"})
                 return
-            if path == "/api/video/open":
-                folder = os.path.join(BASE_DIR, "下载结果")
-                os.makedirs(folder, exist_ok=True)
-                subprocess.Popen(["explorer", os.path.abspath(folder)])
-                self._json({"ok": True})
-                return
             if path == "/api/status":
                 self._json(self.status_payload())
                 return
@@ -2344,28 +2639,21 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/autofill/start":
                 body = self._body()
-                rid = int(body.get("room_id") or 0)
-                if not rid:
-                    self._json({"ok": False, "message": "缺少房间号"})
-                    return
-                info = room_info_cached(rid, ttl=30)
-                if info.get("live", 0) != 0:
-                    self._json({"ok": False, "message": "这个直播间正在直播，只在未开播时补满"})
-                    return
-                if _today_count(rid) >= AUTO_SEND_LIMIT:
-                    self._json({"ok": False, "message": f"今天已经发满 {AUTO_SEND_LIMIT} 条了"})
-                    return
                 try:
-                    AUTOFILL.start(rid, float(body.get("interval", 60) or 60))
-                except ValueError as e:
+                    AUTOFILL.start(_room_id(body.get("room_id")), float(body.get("interval", 10) or 10))
+                except (TypeError, ValueError) as e:
                     self._json({"ok": False, "message": str(e)})
                     return
-                log(f"[补满] 开始给 {info.get('anchor') or rid} 补满，每 {int(AUTOFILL.interval)} 秒随机表情")
                 self._json({"ok": True, **AUTOFILL.status()})
                 return
             if path == "/api/autofill/stop":
                 AUTOFILL.stop()
-                log("[补满] 已停止")
+                self._json({"ok": True, **AUTOFILL.status()})
+                return
+            if path == "/api/video/open":
+                folder = os.path.join(BASE_DIR, "下载结果")
+                os.makedirs(folder, exist_ok=True)
+                subprocess.Popen(["explorer", os.path.abspath(folder)])
                 self._json({"ok": True})
                 return
             if path == "/api/video/start":
@@ -2383,7 +2671,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/video/stop":
                 VIDEOJOB.stop()
-                self._json({"ok": True})
+                self._json({"ok": True, **VIDEOJOB.snapshot()})
                 return
             self._send(404, b"not found", "text/plain")
         except (TypeError, ValueError) as e:
@@ -2504,8 +2792,10 @@ def main():
     finally:
         LOOP.stop()
         REPEAT.stop()
+        AUTOFILL.stop()
         LISTENER.stop()
         GIFJOB.stop()
+        VIDEOJOB.shutdown()
         httpd.server_close()
         try:
             if _remembered_port() == port:

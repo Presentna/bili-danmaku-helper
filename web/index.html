@@ -24,6 +24,7 @@
     <symbol id="ic-repeat" viewBox="0 0 24 24"><path d="M3 11V9a4 4 0 0 1 4-4h13m-4-3 4 3-4 3M21 13v2a4 4 0 0 1-4 4H4m4-3-4 3 4 3"/></symbol>
     <symbol id="ic-folder" viewBox="0 0 24 24"><path d="M2 7V5a2 2 0 0 1 2-2h6l3 3h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7Zm0 3h20"/></symbol>
     <symbol id="ic-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="ic-download" viewBox="0 0 24 24"><path d="M12 3v11m-4-4 4 4 4-4M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
   </defs>
 </svg>
 <header class="top">
@@ -31,6 +32,7 @@
   <nav aria-label="工具切换">
     <button data-page="live" aria-pressed="true"><svg><use href="#ic-chat"/></svg>弹幕助手</button>
     <button data-page="gif" aria-pressed="false"><svg><use href="#ic-pic"/></svg>表情包抓取</button>
+    <button data-page="video" aria-pressed="false"><svg><use href="#ic-download"/></svg>视频下载</button>
   </nav>
   <div class="account">
     <button id="btnFloat" title="打开置顶悬浮窗"><svg><use href="#ic-layer"/></svg><span>悬浮窗</span></button>
@@ -112,10 +114,6 @@
           <div class="presets-top"><h3>常用弹幕</h3><span class="hint">点击发送，勾选参与轮播</span><div class="add-preset"><input id="newPreset" placeholder="新增文案" aria-label="新增常用弹幕"><button id="btnAddPreset"><svg><use href="#ic-plus"/></svg>添加</button></div></div>
           <div class="chips" id="presetList"></div>
         </section>
-        <section class="paper today">
-          <div class="heading"><h2><svg><use href="#ic-pulse"/></svg>今日弹幕</h2><span class="hint" id="todayHint">按零点统计 · 每天最多 10 条</span></div>
-          <div id="todayList" class="today-list"><div class="hint">加载中…</div></div>
-        </section>
         <div class="bottom-grid">
           <section class="paper settings">
             <h2><svg><use href="#ic-repeat"/></svg>定时发送</h2>
@@ -137,24 +135,34 @@
           </section>
         </div>
       </div>
-      <aside class="paper activity">
-        <div class="tabbar"><button class="tab active" data-tab="stream">弹幕流</button><button class="tab" data-tab="log">运行日志</button><span id="streamCount" class="hint"></span></div>
-        <div class="emochips" id="emoChips" style="display:none"></div>
-        <div class="logbox" id="streambox"><div class="streamempty">暂无弹幕</div></div>
-        <div class="logbox" id="logbox" style="display:none"></div>
-      </aside>
+      <div class="side-board">
+        <section class="paper today" aria-labelledby="todayHeading">
+          <div class="heading">
+            <h2 id="todayHeading"><svg><use href="#ic-pulse"/></svg>今日弹幕</h2>
+            <span class="today-date" id="todayDate"></span>
+            <button class="pale today-refresh" type="button" id="btnTodayRefresh" aria-label="刷新今日弹幕" title="刷新今日弹幕"><svg><use href="#ic-repeat"/></svg></button>
+          </div>
+          <div class="today-caption">
+            <span id="todaySummary"></span>
+            <span class="hint" id="todayHint">本工具发送 · 本机时间零点更新</span>
+          </div>
+          <div id="todayTask" class="today-task" hidden></div>
+          <div id="todayList" class="today-list" aria-label="各直播间发送记录"><div class="today-empty">正在读取今日记录…</div></div>
+          <button id="todayMore" class="subtle today-more" type="button" aria-controls="todayList" aria-expanded="false" hidden>展开全部</button>
+        </section>
+        <aside class="paper activity">
+          <div class="tabbar"><button class="tab active" data-tab="stream">弹幕流</button><button class="tab" data-tab="log">运行日志</button><span id="streamCount" class="hint"></span></div>
+          <div class="emochips" id="emoChips" style="display:none"></div>
+          <div class="logbox" id="streambox"><div class="streamempty">暂无弹幕</div></div>
+          <div class="logbox" id="logbox" style="display:none"></div>
+        </aside>
+      </div>
     </div>
   </div>
   <div id="gifPage" hidden>
     <section class="cover search">
       <div class="room-meta"><strong>表情包抓取</strong><span class="badge" id="gifBadge">空闲</span></div>
       <div class="room-controls"><input id="gifKeyword" aria-label="搜索关键词" placeholder="输入角色名或主题，多个关键词用逗号分隔"><button class="primary" id="btnGifStart">开始抓取</button><button class="danger" id="btnGifStop" disabled>停止</button></div>
-    </section>
-    <section class="cover search video-dl">
-      <div class="room-meta"><strong>视频下载</strong><span class="badge off" id="videoBadge">空闲</span></div>
-      <div class="room-controls"><input id="videoUrl" aria-label="视频链接或 BV 号" placeholder="粘贴 B 站视频链接或 BV 号"><button class="primary" id="btnVideoStart">下载视频</button><button class="danger" id="btnVideoStop" disabled>停止</button><button class="pale" id="btnVideoOpen"><svg><use href="#ic-folder"/></svg>打开目录</button></div>
-      <div class="hint" id="videoInfo"></div>
-      <div class="bar"><i id="videoBar"></i></div>
     </section>
     <div class="gallery-board">
       <section class="paper parameters"><div class="heading"><h2>抓取设置</h2><button id="btnGifSave" class="subtle">存为默认</button></div>
@@ -171,6 +179,35 @@
         <div class="gifgrid" id="gifGrid"><div class="gifempty">还没有抓取结果</div></div>
       </section>
     </div>
+  </div>
+  <div id="videoPage" hidden>
+    <section class="cover search video-cover">
+      <div class="room-meta"><strong>视频下载</strong></div>
+      <form class="room-controls" id="videoForm">
+        <input id="videoUrl" type="text" autocomplete="off" spellcheck="false" aria-label="视频链接或 BV 号" placeholder="粘贴含 BV 号的 B 站视频链接，或直接输入 BV 号">
+        <button class="primary" id="btnVideoStart" type="submit"><svg><use href="#ic-download"/></svg>开始下载</button>
+      </form>
+    </section>
+    <section class="paper video-card" id="videoTask" data-state="idle" aria-labelledby="videoHeading">
+      <div class="heading video-heading">
+        <h2 id="videoHeading"><svg><use href="#ic-download"/></svg>下载任务</h2>
+        <span class="badge off" id="videoBadge" role="status">空闲</span>
+        <button class="danger" type="button" id="btnVideoStop" disabled>停止</button>
+        <button class="pale" type="button" id="btnVideoOpen"><svg><use href="#ic-folder"/></svg>打开目录</button>
+      </div>
+      <div class="video-job">
+        <div class="video-icon"><svg><use href="#ic-download"/></svg></div>
+        <div class="video-detail">
+          <h3 id="videoTitle">暂无下载任务</h3>
+          <p id="videoInfo" class="hint"></p>
+          <div class="video-progress" id="videoProgress" role="progressbar" aria-label="视频下载进度" aria-valuemin="0" aria-valuemax="100" hidden>
+            <div class="bar"><i id="videoBar"></i></div>
+          </div>
+          <p class="video-bytes" id="videoBytes"></p>
+          <p class="video-path" id="videoPath"></p>
+        </div>
+      </div>
+    </section>
   </div>
 </main>
 <div class="mask" id="loginMask" role="dialog" aria-label="扫码登录" aria-modal="true">

@@ -53,6 +53,7 @@ async function refresh(){
     STATE = state;
     connectionLost = false;
     render();
+    renderTodayStats();
   }catch(e){
     if(version !== refreshVersion || connectionLost) return;
     connectionLost = true;
@@ -84,7 +85,7 @@ function render(){
     $('roomId').textContent = '#' + (STATE.short_id || STATE.room_id);
     $('roomLive').innerHTML = STATE.room_live == null ? '<span class="badge">查询中</span>' : STATE.room_live === 1
       ? `<span class="badge live">直播中 ${STATE.room_online?fmt(STATE.room_online):''}</span>`
-      : '<span class="badge">未开播</span>';
+      : STATE.room_live === 2 ? '<span class="badge">轮播中</span>' : '<span class="badge">未开播</span>';
   }else{
     $('roomName').textContent = '未识别直播间';
     $('roomTitle').textContent = '';
@@ -993,130 +994,289 @@ for(const id of ['loopInterval','autoInterval','lisThreshold','lisCooldown']){
 }
 
 /* ================= 今日弹幕 ================= */
-async function loadTodayStats(){
-  try{
-    const r = await api('/api/stats/today');
-    if(!r.ok) return;
-    renderTodayStats(r);
-  }catch(e){}
+let todayData = null;
+let todayController = null;
+let todayCommand = false;
+let todayError = false;
+let todayExpanded = false;
+let todayKey = '';
+
+function pageVisible(name){
+  return !document.hidden && !$(name + 'Page').hidden;
 }
 
-function renderTodayStats(r){
+function countOf(value){
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(0, Math.trunc(number)) : 0;
+}
+
+function todayStatus(){
+  return todayData?.autofill || STATE.autofill || {};
+}
+
+function renderTodayStats(){
+  const task = todayStatus();
+  const state = task.status || (task.running ? 'running' : 'idle');
+  const limit = countOf(todayData?.limit || task.limit || STATE.limit);
+  const roomId = countOf(task.room_id);
+  const items = Array.isArray(todayData?.items) ? [...todayData.items] : [];
+  if(task.running){
+    items.sort((a,b) => Number(b.room_id === roomId) - Number(a.room_id === roomId));
+  }
+  const key = JSON.stringify([items, limit, task, STATE.logged_in, todayCommand, todayError, todayExpanded, todayData?.date]);
+  if(key === todayKey) return;
+  todayKey = key;
   const box = $('todayList');
-  if(!box) return;
-  const items = r.items || [];
-  const limit = r.limit || 10;
-  if(!items.length){
-    box.innerHTML = '<div class="hint">还没有看过的直播间</div>';
+  const taskBox = $('todayTask');
+  const probablyActive = document.activeElement;
+  const activeRoom = probablyActive?.dataset?.fillRoom;
+  const activeStop = probablyActive?.id === 'btnFillStop';
+
+  const date = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(todayData?.date || '');
+  $('todayDate').textContent = date ? Number(date[2]) + ' 月 ' + Number(date[3]) + ' 日' : '';
+  $('todaySummary').textContent = todayData && limit ? '每个房间补满到 ' + limit + ' 条' : '';
+  $('todayHint').textContent = todayError ? (todayData ? '更新失败 · 显示上次记录' : '记录读取失败') : '按本机时间零点更新';
+
+  taskBox.hidden = state === 'idle' && !task.running && !todayCommand;
+  taskBox.dataset.state = state;
+  if(!taskBox.hidden){
+    const room = task.anchor || items.find(item=>Number(item.room_id) === roomId)?.anchor;
+    const detail = task.message || (state === 'stopping' ? '正在停止…'
+      : task.running ? '补满中 · ' + countOf(task.today) + '/' + (limit || '—')
+      : ({done:'补满完成', stopped:'补满已停止', error:'补满失败'})[state] || '正在提交…');
+    taskBox.innerHTML = '<span role="status">' + (room ? esc(room) + ' · ' : '') + esc(detail) + '</span>' +
+      (task.running ? '<button id="btnFillStop" class="danger" type="button"' +
+        (state === 'stopping' || todayCommand ? ' disabled' : '') + '>停止补满</button>' : '');
+    $('btnFillStop')?.addEventListener('click', () => changeAutofill('stop'));
+  }else{
+    taskBox.replaceChildren();
+  }
+
+  const more = $('todayMore');
+  more.hidden = items.length <= 4;
+  more.setAttribute('aria-expanded', String(todayExpanded));
+  more.replaceChildren(document.createTextNode(todayExpanded ? '收起记录' : '展开全部（' + items.length + '）'));
+  const visible = todayExpanded ? items : items.slice(0, 4);
+  if(!visible.length){
+    const copy = todayError ? '暂时无法读取今日记录' : todayData ? '识别或设定直播间后，在这里查看发送记录' : '正在读取今日记录…';
+    box.innerHTML = '<div class="today-empty">' + copy + '</div>';
     return;
   }
-  const af = STATE.autofill || {};
-  box.innerHTML = items.map(it => {
-    const full = it.count >= limit;
-    const canFill = !full && it.live === 0;
-    const running = af.running && Number(af.room_id) === Number(it.room_id);
-    let action;
-    if(running){
-      action = `<button class="danger" data-stop="1">停止补满</button>`;
-    }else if(canFill){
-      action = `<button class="pale" data-fill="${it.room_id}">一键补满</button>`;
-    }else{
-      action = full ? '<span class="hint">已满</span>' : '';
+
+  const previousScroll = box.scrollTop;
+  box.innerHTML = visible.map(item => {
+    const rid = countOf(item.room_id);
+    const count = countOf(item.count);
+    const name = item.anchor || '房间 ' + rid;
+    const full = limit > 0 && count >= limit;
+    const percent = limit > 0 ? Math.min(100, count / limit * 100) : 0;
+    const offline = item.live === 0;
+    const live = item.live === 1 || item.live === 2;
+    const liveText = offline ? '未开播' : live ? (item.live === 2 ? '轮播中' : '直播中') : '状态待确认';
+    const running = task.running && rid === roomId;
+    let action = '—';
+    if(running) action = '补满中';
+    else if(full) action = '<span class="completed">已达标</span>';
+    else if(offline && rid && limit) {
+      const disabled = todayCommand || todayError || !STATE.logged_in || task.running;
+      action = '<button class="pale" type="button" data-fill-room="' + rid +
+        '" aria-label="为 ' + esc(name) + ' 补满弹幕"' + (disabled ? ' disabled' : '') +
+        (STATE.logged_in ? '>补满' : '>登录后可用') + '</button>';
     }
-    return `<div class="today-row">
-      <span class="today-name" title="${esc(it.room_title || '')}">${esc(it.anchor || ('房间 ' + it.room_id))}</span>
-      <span class="today-count">${it.count}/${limit}</span>
-      <span class="today-live ${it.live === 0 ? 'off' : 'on'}">${esc(it.live_text || '')}</span>
-      ${action}
-    </div>`;
+    return '<div class="today-row' + (full ? ' is-full' : '') +'">' +
+      '<div class="today-room"><span class="today-name" title="' + esc(item.room_title || name) + '">' + esc(name) +
+      '</span><span class="today-live' + (offline ? ' is-offline' : live ? ' is-live' : '') + '">' + liveText + '</span></div>' +
+      '<div class="today-quota"><span class="today-count"><strong>' + count + '</strong> / ' + (limit || '—') + '</span>' +
+      '<span class="today-meter" aria-hidden="true"><i style="width:' + percent + '%"></i></span></div>' +
+      '<div class="today-action">' + action + '</div></div>';
   }).join('');
-  box.querySelectorAll('[data-fill]').forEach(b => {
-    b.onclick = () => startAutofill(Number(b.dataset.fill));
-  });
-  box.querySelectorAll('[data-stop]').forEach(b => {
-    b.onclick = () => stopAutofill();
-  });
+  box.scrollTop = previousScroll;
+  if(activeRoom) box.querySelector('[data-fill-room="' + countOf(activeRoom) + '"]:enabled')?.focus({preventScroll:true});
+  if(activeStop) $('btnFillStop')?.focus({preventScroll:true});
 }
 
-async function startAutofill(roomId){
+async function loadTodayStats(){
+  if(todayController || todayCommand) return;
+  const controller = new AbortController();
+  todayController = controller;
+  $('btnTodayRefresh').disabled = true;
   try{
-    const r = await api('/api/autofill/start', {room_id: roomId});
-    toast(r.ok ? '开始补满：每 60 秒随机发表情，发满 10 条自动停' : (r.message || '启动失败'), r.ok ? 'ok' : 'err');
-    refresh(); loadTodayStats();
-  }catch(e){ toast(e.message, 'err'); }
+    const data = await api('/api/stats/today', undefined, controller.signal);
+    if(!controller.signal.aborted){
+      todayData = data;
+      todayError = false;
+      renderTodayStats();
+    }
+  }catch(error){
+    if(!controller.signal.aborted){
+      todayError = true;
+      renderTodayStats();
+    }
+  }finally{
+    if(todayController === controller){
+      todayController = null;
+      $('btnTodayRefresh').disabled = false;
+    }
+  }
 }
 
-async function stopAutofill(){
+async function changeAutofill(action, roomId){
+  if(todayCommand) return;
+  if(action === 'start' && (!STATE.logged_in || todayError || todayStatus().running)) return;
+  todayCommand = true;
+  todayController?.abort();
+  todayController = null;
+  $('btnTodayRefresh').disabled = true;
+  renderTodayStats();
   try{
-    await api('/api/autofill/stop', {});
-    toast('已停止补满');
-    refresh(); loadTodayStats();
-  }catch(e){ toast(e.message, 'err'); }
+    const result = await api('/api/autofill/' + action, action === 'start' ? {room_id:roomId} : {});
+    if(todayData && typeof result.running === 'boolean') todayData.autofill = result;
+    toast(action === 'start' ? '已提交补满任务' : '已请求停止', 'ok');
+  }catch(error){
+    toast(error.message, 'err');
+  }finally{
+    todayCommand = false;
+    renderTodayStats();
+    void loadTodayStats();
+  }
 }
+
+$('todayList').addEventListener('click', event=>{
+  const button = event.target.closest('[data-fill-room]');
+  if(button && !button.disabled) void changeAutofill('start', Number(button.dataset.fillRoom));
+});
+$('todayMore').onclick = ()=>{
+  todayExpanded = !todayExpanded;
+  renderTodayStats();
+};
+$('btnTodayRefresh').onclick = loadTodayStats;
 
 /* ================= 视频下载 ================= */
-async function refreshVideo(){
-  try{
-    const r = await api('/api/video/status');
-    if(!r.ok) return;
-    renderVideo(r);
-  }catch(e){}
-}
+let videoState = {};
+let videoController = null;
+let videoCommand = '';
+let videoError = false;
+const videoLabels = {
+  idle:'空闲', preparing:'准备中', starting:'准备中', running:'下载中',
+  stopping:'停止中', stopped:'已停止', done:'已完成', error:'失败'
+};
 
-function renderVideo(r){
+function renderVideo(){
+  const r = videoState;
+  const state = videoCommand === 'start' ? 'preparing' : videoCommand === 'stop' ? 'stopping'
+    : r.status || (r.running ? 'running' : 'idle');
+  const running = !!r.running || ['running','stopping','starting','preparing'].includes(state);
   const badge = $('videoBadge');
-  if(!badge) return;
-  const running = !!r.running;
-  badge.className = 'badge ' + (running ? 'on' : 'off');
-  badge.textContent = running ? '下载中' : (r.status === 'done' ? '已完成' : r.status === 'error' ? '失败' : '空闲');
-  $('btnVideoStart').disabled = running;
-  $('btnVideoStop').disabled = !running;
-  const pct = r.total ? Math.min(100, Math.round(r.done / r.total * 100)) : 0;
-  $('videoBar').style.width = pct + '%';
-  let info = '';
-  if(running){
-    info = `${r.title || r.bvid} · ${(r.done / 1048576).toFixed(1)}/${(r.total / 1048576).toFixed(1)} MB (${pct}%)`;
-  }else if(r.status === 'done'){
-    info = `${r.title} · ${r.message} · ${r.path}`;
-  }else if(r.status === 'error'){
-    info = '失败：' + (r.message || '');
-  }else if(r.status === 'stopped'){
-    info = '已停止';
+  badge.className = 'badge ' + (state === 'error' || videoError ? 'bad' : running || state === 'done' ? 'on' : 'off');
+  badge.textContent = videoError ? '状态读取失败' : (videoLabels[state] || '空闲');
+  $('videoTask').dataset.state = state;
+  $('btnVideoStart').disabled = running || videoError;
+  $('btnVideoStop').disabled = !running || !!videoCommand || state === 'stopping';
+  $('videoTitle').textContent = state === 'idle' ? '暂无下载任务'
+    : r.title || r.bvid || (state === 'preparing' ? '正在读取视频信息' : '视频下载');
+  $('videoInfo').textContent = videoError ? '暂时无法读取任务状态，正在重试。'
+    : (r.message && (!videoCommand || videoCommand === 'stop') ? r.message : '');
+  const progress = $('videoProgress');
+  const done = countOf(r.done);
+  const total = countOf(r.total);
+  const percent = state === 'done' ? 100 : total ? Math.min(100, Math.round(done / total * 100)) : null;
+  progress.hidden = !running && state !== 'done';
+  if(percent === null){
+    progress.removeAttribute('aria-valuenow');
+    $('videoBar').style.removeProperty('width');
+  }else{
+    progress.setAttribute('aria-valuenow', String(percent));
+    $('videoBar').style.width = percent + '%';
   }
-  $('videoInfo').textContent = info;
+  $('videoBytes').textContent = (total || done) && (running || state === 'done')
+    ? (done/1048576).toFixed(1) + (total ? ' / ' + (total/1048576).toFixed(1) : '') + ' MB' +
+      (percent === null ? ' · 总大小未知' : ' · ' + percent + '%')
+    : (state === 'done' ? '100%' : '');
+  $('videoPath').textContent = state === 'done' ? r.filename || (r.path || '').split(/[\\/]/).pop() : '';
 }
 
-$('btnVideoStart').onclick = async ()=>{
+async function refreshVideo(){
+  if(videoController || videoCommand) return;
+  const controller = new AbortController();
+  videoController = controller;
+  try{
+    const result = await api('/api/video/status', undefined, controller.signal);
+    if(!controller.signal.aborted){
+      videoState = result;
+      videoError = false;
+      renderVideo();
+    }
+  }catch(error){
+    if(!controller.signal.aborted){
+      videoError = true;
+      renderVideo();
+    }
+  }finally{
+    if(videoController === controller) videoController = null;
+  }
+}
+
+async function changeVideo(action, params){
+  if(videoCommand) return;
+  videoCommand = action;
+  videoController?.abort();
+  videoController = null;
+  const previous = videoState;
+  if(action === 'start') videoState = {};
+  renderVideo();
+  try{
+    const result = await api('/api/video/' + action, params);
+    if(result.status) videoState = result;
+    else if(action === 'stop') videoState = {...videoState, status:'stopping'};
+    videoError = false;
+  }catch(error){
+    videoState = previous;
+    toast(error.message, 'err');
+  }finally{
+    videoCommand = '';
+    renderVideo();
+    void refreshVideo();
+  }
+}
+
+$('videoForm').addEventListener('submit', event=>{
+  event.preventDefault();
+  if($('btnVideoStart').disabled) return;
   const url = $('videoUrl').value.trim();
-  if(!url){ toast('先粘贴视频链接或 BV 号', 'err'); return; }
-  try{
-    const r = await api('/api/video/start', {url});
-    if(!r.ok){ toast(r.message || '启动失败', 'err'); return; }
-    toast('开始下载视频');
-    refreshVideo();
-  }catch(e){ toast(e.message, 'err'); }
+  if(!url){ toast('请输入视频链接或 BV 号', 'err'); $('videoUrl').focus(); return; }
+  void changeVideo('start', {url});
+});
+$('btnVideoStop').onclick = () => changeVideo('stop', {});
+$('btnVideoOpen').onclick = async function(){
+  this.disabled = true;
+  try{ await api('/api/video/open', {}); }
+  catch(error){ toast(error.message, 'err'); }
+  finally{ this.disabled = false; }
 };
-$('btnVideoStop').onclick = async ()=>{
-  try{
-    await api('/api/video/stop', {});
-    refreshVideo();
-  }catch(e){ toast(e.message, 'err'); }
-};
-$('btnVideoOpen').onclick = async ()=>{
-  try{ await api('/api/video/open', {}); }catch(e){ toast(e.message, 'err'); }
-};
+
+function updateNewPages(){
+  if(pageVisible('live')) void loadTodayStats();
+  if(pageVisible('video')) void refreshVideo();
+}
+window.addEventListener('hashchange', updateNewPages);
+document.addEventListener('visibilitychange', updateNewPages);
+
+
 
 /* ================= 启动 ================= */
 refresh();
 setInterval(() => { if (!refreshing) refresh(); }, 4000);
 setInterval(refreshLogs, 2500);
 setInterval(refreshListen, 1500);
-setInterval(loadTodayStats, 15000);
-setInterval(refreshVideo, 1500);
+setInterval(() => {
+  if(pageVisible('live') || todayStatus().running) void loadTodayStats();
+}, 4500);
+setInterval(() => {
+  if(pageVisible('video') || videoState.running) void refreshVideo();
+}, 1800);
 refreshLogs();
 refreshListen();
-loadTodayStats();
-refreshVideo();
+requestAnimationFrame(updateNewPages);
 updateCounter();
 loadGifDefaults();
 refreshGif();

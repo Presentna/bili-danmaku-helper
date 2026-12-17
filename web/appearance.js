@@ -74,7 +74,8 @@
     });
     const pages = document.querySelectorAll('nav [data-page]');
     function showPage() {
-      const active = location.hash === '#gif' ? 'gif' : 'live';
+      const anchor = location.hash.slice(1);
+      const active = ['gif', 'video'].includes(anchor) ? anchor : 'live';
       pages.forEach(button => {
         const selected = button.dataset.page === active;
         button.setAttribute('aria-pressed', String(selected));
