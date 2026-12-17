@@ -1014,16 +1014,22 @@ function todayStatus(){
   return todayData?.autofill || STATE.autofill || {};
 }
 
+function allStatus(){
+  return STATE.autofill_all || todayData?.autofill_all || {};
+}
+
 function renderTodayStats(){
   const task = todayStatus();
   const state = task.status || (task.running ? 'running' : 'idle');
+  const all = allStatus();
+  const allState = all.status || (all.running ? 'running' : 'idle');
   const limit = countOf(todayData?.limit || task.limit || STATE.limit);
   const roomId = countOf(task.room_id);
   const items = Array.isArray(todayData?.items) ? [...todayData.items] : [];
   if(task.running){
     items.sort((a,b) => Number(b.room_id === roomId) - Number(a.room_id === roomId));
   }
-  const key = JSON.stringify([items, limit, task, STATE.logged_in, todayCommand, todayError, todayExpanded, todayData?.date]);
+  const key = JSON.stringify([items, limit, task, all, STATE.logged_in, todayCommand, todayError, todayExpanded, todayData?.date]);
   if(key === todayKey) return;
   todayKey = key;
   const box = $('todayList');
@@ -1037,9 +1043,29 @@ function renderTodayStats(){
   $('todaySummary').textContent = todayData && limit ? '每个房间补满到 ' + limit + ' 条' : '';
   $('todayHint').textContent = todayError ? (todayData ? '更新失败 · 显示上次记录' : '记录读取失败') : '按本机时间零点更新';
 
-  taskBox.hidden = state === 'idle' && !task.running && !todayCommand;
-  taskBox.dataset.state = state;
-  if(!taskBox.hidden){
+  const fillBtn = $('btnFillAll');
+  if(fillBtn){
+    const busy = allState !== 'idle' && !!all.running || allState === 'stopping';
+    fillBtn.textContent = busy ? '停止全部' : '全部补满';
+    fillBtn.disabled = todayCommand || !STATE.logged_in || todayError || (state !== 'idle' && !!task.running);
+  }
+
+  if(allState !== 'idle'){
+    taskBox.hidden = false;
+    taskBox.dataset.state = allState;
+    const detail = all.message || (allState === 'stopping' ? '正在停止…'
+      : all.running ? '全部补满 ' + countOf(all.done) + '/' + countOf(all.total)
+      : ({done:'全部补满完成', stopped:'全部补满已停止', error:'全部补满失败'})[allState] || '正在提交…');
+    taskBox.innerHTML = '<span role="status">' + esc(detail) + '</span>' +
+      (all.running ? '<button id="btnAllStop" class="danger" type="button"' +
+        (allState === 'stopping' || todayCommand ? ' disabled' : '') + '>停止全部</button>' : '');
+    $('btnAllStop')?.addEventListener('click', () => changeAllFill('stop'));
+  }else if(state === 'idle' && !task.running && !todayCommand){
+    taskBox.hidden = true;
+    taskBox.replaceChildren();
+  }else{
+    taskBox.hidden = false;
+    taskBox.dataset.state = state;
     const room = task.anchor || items.find(item=>Number(item.room_id) === roomId)?.anchor;
     const detail = task.message || (state === 'stopping' ? '正在停止…'
       : task.running ? '补满中 · ' + countOf(task.today) + '/' + (limit || '—')
@@ -1048,8 +1074,6 @@ function renderTodayStats(){
       (task.running ? '<button id="btnFillStop" class="danger" type="button"' +
         (state === 'stopping' || todayCommand ? ' disabled' : '') + '>停止补满</button>' : '');
     $('btnFillStop')?.addEventListener('click', () => changeAutofill('stop'));
-  }else{
-    taskBox.replaceChildren();
   }
 
   const more = $('todayMore');
@@ -1149,7 +1173,29 @@ $('todayMore').onclick = ()=>{
   todayExpanded = !todayExpanded;
   renderTodayStats();
 };
+async function changeAllFill(action){
+  if(todayCommand) return;
+  if(action === 'start' && (!STATE.logged_in || todayError || allStatus().running)) return;
+  todayCommand = true;
+  todayController?.abort();
+  todayController = null;
+  $('btnTodayRefresh').disabled = true;
+  renderTodayStats();
+  try{
+    const result = await api('/api/autofill/all/' + action, {});
+    if(typeof result.running === 'boolean') STATE.autofill_all = result;
+    toast(action === 'start' ? '已开始全部补满' : '已请求停止', 'ok');
+  }catch(error){
+    toast(error.message, 'err');
+  }finally{
+    todayCommand = false;
+    renderTodayStats();
+    void loadTodayStats();
+  }
+}
+
 $('btnTodayRefresh').onclick = loadTodayStats;
+$('btnFillAll').onclick = ()=> changeAllFill(allStatus().running ? 'stop' : 'start');
 
 /* ================= 视频下载 ================= */
 let videoState = {};

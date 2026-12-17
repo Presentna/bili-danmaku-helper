@@ -137,6 +137,8 @@ DEFAULT_CONFIG = {
     },
     # 每日发送计数（按自然日重置），用于「今日弹幕」统计
     "daily_sends": {"date": "", "counts": {}},
+    # 每天 15:00 自动全部补满（记录上次自动执行的日期）
+    "auto_fill_schedule": {"last_date": ""},
 }
 
 _cfg_lock = threading.RLock()
@@ -1187,6 +1189,151 @@ class AutoFill:
 
 
 AUTOFILL = AutoFill()
+
+
+AUTO_FILL_HOUR = 15   # 每天下午 3 点自动全部补满
+
+
+class AutoFillAll:
+    """串行给「未开播且今日未满」的直播间逐个补满。"""
+
+    def __init__(self):
+        self.running = False
+        self.phase = "idle"
+        self.message = ""
+        self.total = 0
+        self.done = 0
+        self.current_room = 0
+        self.current_anchor = ""
+        self.thread = None
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.queue = []
+
+    def start(self, interval=10.0):
+        with self.lock:
+            if self.running:
+                raise ValueError("全部补满正在运行，请先停止")
+        # 定时触发时缓存可能还没热，先等状态查出来（最多 15 秒）
+        deadline = time.time() + 15
+        while True:
+            stats = _today_stats()
+            limit = int(stats.get("limit") or AUTO_SEND_LIMIT)
+            items = stats.get("items") or []
+            rooms = [it for it in items
+                     if it.get("live") == 0 and int(it.get("count") or 0) < limit]
+            if rooms or any(it.get("live") is not None for it in items) or time.time() >= deadline:
+                break
+            time.sleep(1.0)
+        if not rooms:
+            raise ValueError("没有需要补满的未开播直播间")
+        with self.lock:
+            if self.running:
+                raise ValueError("全部补满正在运行，请先停止")
+            self.queue = rooms
+            self.total = len(rooms)
+            self.done = 0
+            self.current_room = 0
+            self.current_anchor = ""
+            self.stop_event = threading.Event()
+            self.phase = "running"
+            self.message = f"准备补满 {self.total} 个直播间"
+            self.running = True
+            self.thread = threading.Thread(target=self._run, args=(interval,), daemon=True)
+            self.thread.start()
+
+    def stop(self):
+        with self.lock:
+            if self.running:
+                self.stop_event.set()
+                self.phase = "stopping"
+                self.message = "正在停止…"
+        AUTOFILL.stop("已停止补满")
+
+    def status(self):
+        with self.lock:
+            return {
+                "running": self.running,
+                "status": self.phase,
+                "message": self.message,
+                "total": self.total,
+                "done": self.done,
+                "room_id": self.current_room,
+                "anchor": self.current_anchor,
+            }
+
+    def _run(self, interval):
+        phase, message = "done", "全部补满完成"
+        try:
+            total = self.total
+            for i, room in enumerate(self.queue):
+                if self.stop_event.is_set():
+                    phase, message = "stopped", f"已停止（完成 {self.done}/{total}）"
+                    break
+                rid = int(room.get("room_id") or 0)
+                name = room.get("anchor") or str(rid)
+                with self.lock:
+                    self.current_room = rid
+                    self.current_anchor = name
+                    self.message = f"正在补满 {name}（{i + 1}/{total}）"
+                try:
+                    AUTOFILL.start(rid, interval)
+                except ValueError as e:
+                    log(f"[全部补满] 跳过 {name}：{e}")
+                    with self.lock:
+                        self.done = i + 1
+                    continue
+                while AUTOFILL.running and not self.stop_event.is_set():
+                    time.sleep(0.4)
+                if self.stop_event.is_set():
+                    AUTOFILL.stop("已停止补满")
+                    phase, message = "stopped", f"已停止（完成 {self.done}/{total}）"
+                    break
+                with self.lock:
+                    self.done = i + 1
+            else:
+                phase, message = "done", f"全部补满完成（{self.done}/{total}）"
+        except Exception as e:
+            phase, message = "error", f"全部补满出错：{e}"
+            log(f"[全部补满] 出错：{e}")
+        finally:
+            with self.lock:
+                self.running = False
+                self.phase = phase
+                self.message = message
+            log(f"[全部补满] {message}")
+
+
+AUTOALL = AutoFillAll()
+
+
+def _auto_fill_tick(now=None):
+    """检查一次是否该自动补满（到点且当天没跑过就跑一次）。返回是否触发。"""
+    now = now or time.localtime()
+    today = time.strftime("%Y-%m-%d", now)
+    sched = CFG.get("auto_fill_schedule") or {}
+    if (now.tm_hour < AUTO_FILL_HOUR or sched.get("last_date") == today
+            or AUTOALL.running or AUTOFILL.running):
+        return False
+    CFG["auto_fill_schedule"] = {"last_date": today}
+    save_config(CFG)
+    try:
+        AUTOALL.start()
+        log(f"[定时] 已到 {AUTO_FILL_HOUR}:00，自动全部补满已启动")
+        return True
+    except ValueError as e:
+        log(f"[定时] 自动补满跳过：{e}")
+        return False
+
+
+def _auto_fill_scheduler():
+    """后台线程：每 30 秒检查一次是否到 15:00。"""
+    while True:
+        try:
+            _auto_fill_tick()
+        except Exception:
+            pass
+        time.sleep(30)
 
 
 def _parse_bvid(raw: str) -> str:
@@ -2646,6 +2793,19 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 self._json({"ok": True, **AUTOFILL.status()})
                 return
+            if path == "/api/autofill/all/start":
+                body = self._body()
+                try:
+                    AUTOALL.start(float(body.get("interval", 10) or 10))
+                except (TypeError, ValueError) as e:
+                    self._json({"ok": False, "message": str(e)})
+                    return
+                self._json({"ok": True, **AUTOALL.status()})
+                return
+            if path == "/api/autofill/all/stop":
+                AUTOALL.stop()
+                self._json({"ok": True, **AUTOALL.status()})
+                return
             if path == "/api/autofill/stop":
                 AUTOFILL.stop()
                 self._json({"ok": True, **AUTOFILL.status()})
@@ -2704,6 +2864,7 @@ class Handler(BaseHTTPRequestHandler):
             "limit": AUTO_SEND_LIMIT,
             "listen": LISTENER.status(),
             "autofill": AUTOFILL.status(),
+            "autofill_all": AUTOALL.status(),
         }
 
 
@@ -2784,6 +2945,7 @@ def main():
         pass
     try:
         console.banner(url, CFG.get("uname"), GIF_OUT_ROOT)
+        threading.Thread(target=_auto_fill_scheduler, daemon=True).start()
         if browser:
             console.open_edge(url, window, APP_NAME)
         httpd.serve_forever()
@@ -2792,6 +2954,7 @@ def main():
     finally:
         LOOP.stop()
         REPEAT.stop()
+        AUTOALL.stop()
         AUTOFILL.stop()
         LISTENER.stop()
         GIFJOB.stop()
